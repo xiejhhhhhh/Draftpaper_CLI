@@ -66,10 +66,13 @@ PDF_OUTPUTS = [
 
 def _pdf_compile_input_hashes(project_path: Path) -> dict[str, str]:
     """Hash the assembled sources and publication assets consumed by LaTeX."""
+    assembled_tables = list((project_path / "latex" / "supplementary" / "tables").glob("*.tex"))
     candidates = {
         project_path / "latex" / "main.tex",
         project_path / "latex" / "library.bib",
         *list((project_path / "latex" / "sections").glob("*.tex")),
+        *assembled_tables,
+        *(project_path / "supplementary" / "tables" / path.name for path in assembled_tables),
         *list((project_path / "latex").glob("*.bst")),
         *list((project_path / "writing" / "table_fragments").glob("*.tex")),
         *list((project_path / "results" / "tables").glob("*.tex")),
@@ -609,6 +612,32 @@ def _copy_sections(project_path: Path, sections: dict[str, str], *, output_root:
                 return rf"\input{{../results/tables/{table_name}}}"
 
             rendered = re.sub(r"\\input\{tables/([^{}\n]+)\}", _resolve_result_table, rendered)
+            # Supplementary fragments are authored under the project-level
+            # ``supplementary/tables`` directory (with a results/tables
+            # fallback for generated diagnostics), but the assembled LaTeX
+            # tree is self-contained. Materialize only declared .tex inputs so
+            # the manuscript can compile without relying on the project root.
+            for raw_name in dict.fromkeys(
+                re.findall(r"\\input\{supplementary/tables/([^{}\n]+)\}", rendered)
+            ):
+                table_name = Path(raw_name).name
+                candidates = [
+                    project_path / "supplementary" / "tables" / table_name,
+                    project_path / "results" / "tables" / table_name,
+                ]
+                table_path = next((path for path in candidates if path.is_file()), None)
+                if table_path is None and Path(table_name).suffix.lower() != ".tex":
+                    table_name = f"{table_name}.tex"
+                    candidates = [
+                        project_path / "supplementary" / "tables" / table_name,
+                        project_path / "results" / "tables" / table_name,
+                    ]
+                    table_path = next((path for path in candidates if path.is_file()), None)
+                if table_path is not None and table_path.suffix.lower() == ".tex":
+                    target = output_root / "latex" / "supplementary" / "tables" / table_name
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_text(table_path.read_text(encoding="utf-8-sig"), encoding="utf-8")
+                    outputs.append(str(target.relative_to(output_root)).replace("\\", "/"))
         (output_root / relative).write_text(rendered, encoding="utf-8")
         outputs.append(relative)
     return outputs
@@ -771,6 +800,24 @@ def _semantic_result_table_sources(project_path: Path, source: str) -> list[str]
         if table_path.suffix.lower() != ".tex":
             table_path = table_path.with_suffix(".tex")
         if table_path.is_file():
+            fragments.append(table_path.read_text(encoding="utf-8-sig"))
+    for raw_name in dict.fromkeys(
+        re.findall(r"\\input\{supplementary/tables/([^{}\n]+)\}", source)
+    ):
+        name = Path(raw_name).name
+        candidates = [
+            project_path / "supplementary" / "tables" / name,
+            project_path / "results" / "tables" / name,
+        ]
+        table_path = next((path for path in candidates if path.is_file()), None)
+        if table_path is None and Path(name).suffix.lower() != ".tex":
+            name = f"{name}.tex"
+            candidates = [
+                project_path / "supplementary" / "tables" / name,
+                project_path / "results" / "tables" / name,
+            ]
+            table_path = next((path for path in candidates if path.is_file()), None)
+        if table_path is not None and table_path.suffix.lower() == ".tex":
             fragments.append(table_path.read_text(encoding="utf-8-sig"))
     return fragments
 

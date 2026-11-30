@@ -321,7 +321,9 @@ def _metric_rank(record: dict[str, Any]) -> tuple[int, int, int, float]:
 
 def _metric_family(value: Any) -> str:
     name = str(value or "").strip().lower()
-    if name in {"f1", "f1_macro", "macro_f1"}:
+    # Preserve the explicit controlled-diagnostic suffix while allowing the
+    # family matcher to resolve the configured primary metric ``f1``.
+    if name in {"f1", "f1_macro", "macro_f1", "f1_diagnostic"}:
         return "f1"
     if name in {"auc", "roc_auc"}:
         return "auc"

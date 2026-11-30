@@ -377,6 +377,48 @@ class MethodPlanAndResultValidityTests(unittest.TestCase):
             self.assertEqual(report["observed_value"], 0.8053)
             self.assertEqual(report["resolved_run_id"], "run-1")
 
+    def test_result_validity_treats_controlled_f1_diagnostic_as_f1_family(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            project = create_project(root=tmp, idea="Controlled audit diagnostic", field="workflow engineering")
+            prepare_project(project.path)
+            collect_method_plan(project.path, primary_metric="f1")
+            (project.path / "methods" / "primary_metric_contract.json").write_text(
+                json.dumps({
+                    "schema_version": "dpl.primary_metric_contract.v1",
+                    "metric_definition_id": "f1_diagnostic",
+                    "task_id": "audit_detection",
+                    "cohort_id": "cohort:anomaly_injection_2023",
+                    "sample_unit": "anomaly_instance",
+                    "model_id": "AAEW_anomaly_detection",
+                    "validation_design_id": "controlled_anomaly_injection",
+                    "split_id": "injection:test",
+                    "aggregation_id": "arithmetic_macro_over_four_scenario_diagnostic",
+                    "uncertainty_definition_id": "none",
+                    "interpretation_scope": "controlled implementation recovery only",
+                }),
+                encoding="utf-8",
+            )
+            (project.path / "results" / "tables" / "metric_evidence.csv").write_text(
+                "metric,value,model_id,validation_design_id,cohort_id,sample_unit,split_id,aggregation_id,uncertainty_definition_id,evidence_role\n"
+                "f1_diagnostic,0.5,AAEW_anomaly_detection,controlled_anomaly_injection,cohort:anomaly_injection_2023,anomaly_instance,injection:test,arithmetic_macro_over_four_scenario_diagnostic,none,primary\n",
+                encoding="utf-8",
+            )
+            (project.path / "methods" / "run_manifest.yaml").write_text(
+                json.dumps({
+                    "status": "success",
+                    "run_id": "controlled-diagnostic-run",
+                    "output_files": ["results/tables/metric_evidence.csv"],
+                }),
+                encoding="utf-8",
+            )
+
+            result = assess_result_validity(project.path)
+            report = json.loads((project.path / "results" / "result_validity_report.json").read_text(encoding="utf-8"))
+
+            self.assertIn(result["decision"], {"conditional_pass", "pass"})
+            self.assertEqual(report["observed_value"], 0.5)
+            self.assertEqual(report["metric_semantics"], "controlled_implementation_check")
+
     def test_cli_collect_method_plan_and_assess_result_validity(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             project = create_project(root=tmp, idea="CLI validity", field="workflow engineering")

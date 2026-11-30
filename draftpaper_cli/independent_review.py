@@ -275,6 +275,13 @@ def _anonymize_review_tex(tex: str) -> str:
     return tex
 
 
+def _review_supplementary_tables(latex_root: Path) -> list[Path]:
+    return sorted(
+        path for path in (latex_root / "supplementary" / "tables").glob("*.tex")
+        if path.is_file() and not path.is_symlink() and path.resolve().is_relative_to(latex_root.resolve())
+    )
+
+
 def _compile_anonymous_review_pdf(root: Path, identities: list[str]) -> tuple[Path, list[Path]]:
     source_dir = root / "latex"
     build_dir = root / REVIEW_ROOT / "anonymous_build"
@@ -312,6 +319,14 @@ def _compile_anonymous_review_pdf(root: Path, identities: list[str]) -> tuple[Pa
                 encoding="utf-8",
             )
             copied_sources.append(target)
+    for source in _review_supplementary_tables(source_dir):
+        target = build_dir / source.relative_to(source_dir)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(
+            _sanitize_anonymous_text(source.read_text(encoding="utf-8-sig", errors="replace"), identities),
+            encoding="utf-8",
+        )
+        copied_sources.append(target)
     shutil.copyfile(source_dir / "library.bib", build_dir / "library.bib")
 
     engine = _find_latex_executable(["xelatex", "xelatex.exe", "pdflatex", "pdflatex.exe"])
@@ -428,6 +443,17 @@ def _review_reproducibility_files(root: Path, identities: list[str]) -> tuple[li
     return accepted, excluded
 
 
+REVIEWER_ARCHIVE_MANIFEST = "dpl.independent_review_archive_manifest.v1"
+
+
+def reviewer_archive_manifest(manifest: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "schema_version": REVIEWER_ARCHIVE_MANIFEST,
+        "bundle_hash": manifest["bundle_hash"],
+        "frozen_artifacts": manifest["frozen_artifacts"],
+    }
+
+
 def prepare_independent_manuscript_review(project: str | Path) -> dict[str, Any]:
     state = load_project(project)
     root = state.path
@@ -448,7 +474,9 @@ def prepare_independent_manuscript_review(project: str | Path) -> dict[str, Any]
         if remaining or _pdf_contains_generic_identity(pdf):
             raise IndependentReviewError("Anonymous review build still contains declared identity: " + ", ".join(remaining))
     else:
-        anonymous_sources = [root / "latex" / "main.tex", *list((root / "latex" / "sections").glob("*.tex"))]
+        latex_root = root / "latex"
+        anonymous_sources = [latex_root / "main.tex", *(latex_root / "sections").glob("*.tex"),
+                             *_review_supplementary_tables(latex_root)]
     from .reproducibility_bundle import selected_result_assets, smoke_dependency_closure
 
     figures, tables = selected_result_assets(root)
@@ -470,6 +498,11 @@ def prepare_independent_manuscript_review(project: str | Path) -> dict[str, Any]
         "figures": _relative_hashes(root, figures),
         "tables": _relative_hashes(root, tables),
         "references": _relative_hashes(root, references),
+        # Internal evidence snapshots and audit ledgers are intentionally
+        # withheld from blind reviewers.  Keep an explicit empty evidence
+        # group so the public bundle conforms to the final-release schema
+        # without exposing coordinator-only material.
+        "evidence": [],
         "reproducibility": _relative_hashes(root, reproducibility),
     }
     visibility_issues = validate_reviewer_visible_frozen(frozen)
@@ -478,6 +511,7 @@ def prepare_independent_manuscript_review(project: str | Path) -> dict[str, Any]
         raise IndependentReviewError("Internal audit material cannot enter a reviewer-visible bundle: " + details)
     core = {
         "schema_version": "dpl.independent_review_bundle.v1",
+        "archive_manifest_schema": REVIEWER_ARCHIVE_MANIFEST,
         "project_id_hash": hashlib.sha256(str(state.metadata.get("project_id")).encode()).hexdigest(),
         "submission_anonymized": True,
         "full_manuscript_reviewed": True,
@@ -535,6 +569,10 @@ def prepare_independent_manuscript_review(project: str | Path) -> dict[str, Any]
     zip_path = root / BUNDLE_ZIP
     zip_path.parent.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr(
+            "bundle_manifest.json",
+            json.dumps(reviewer_archive_manifest(manifest), sort_keys=True, ensure_ascii=False).encode("utf-8"),
+        )
         for relative, content in _frozen_archive_payloads(root, frozen):
             archive.writestr(relative, content)
     return {

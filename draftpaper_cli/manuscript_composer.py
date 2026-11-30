@@ -491,6 +491,91 @@ def _compact_paper_brief(brief: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _compact_method_writing_contract(contract: dict[str, Any]) -> dict[str, Any]:
+    """Keep the method-writing contract useful without replaying full ledgers.
+
+    The authoritative formula and reproducibility artifacts remain on disk and
+    are referenced by the packet.  This view retains the fields required for
+    prose composition while omitting the large implementation inventory that
+    otherwise makes a regenerated Methods packet exceed the hard context
+    budget when a project gains helper modules between runs.
+    """
+    if not isinstance(contract, dict):
+        return {}
+    compact = {
+        key: contract.get(key)
+        for key in ("data_role", "claim_boundary", "forbidden_in_manuscript")
+        if contract.get(key) not in (None, "", [], {})
+    }
+    for key, limit in (("analysis_steps", 1800), ("verification_summary", 900)):
+        value = contract.get(key)
+        if value not in (None, "", [], {}):
+            compact[key] = _compact_text(value, limit)
+
+    formula_manifest = contract.get("formula_manifest")
+    if isinstance(formula_manifest, dict):
+        formula_view = {
+            key: formula_manifest.get(key)
+            for key in (
+                "schema_version", "status", "formula_count", "generated_at",
+                "generator_by", "generator_url", "generator_contact",
+                "generator_license", "generator_sponsorship_note",
+            )
+            if formula_manifest.get(key) not in (None, "", [], {})
+        }
+        formulas = []
+        for item in formula_manifest.get("formulas") or []:
+            if not isinstance(item, dict):
+                continue
+            formulas.append({
+                key: _compact_text(item.get(key), {
+                    "latex": 720,
+                    "variables": 420,
+                    "required_explanation": 240,
+                    "source": 180,
+                }.get(key, 180))
+                for key in (
+                    "id", "name", "latex", "variables", "source",
+                    "required_explanation",
+                )
+                if item.get(key) not in (None, "", [], {})
+            })
+        formula_view["formulas"] = formulas
+        compact["formula_manifest"] = formula_view
+
+    reproducibility = contract.get("reproducibility_contract")
+    if isinstance(reproducibility, dict):
+        repro_view = {
+            key: reproducibility.get(key)
+            for key in (
+                "schema_version", "source_file_count", "software_modules",
+                "software_versions", "model_provenance", "feature_groups",
+                "preprocessing_components", "estimators", "validation_splitters",
+                "required_writer_topics", "comparison_semantics_policy", "policy",
+            )
+            if reproducibility.get(key) not in (None, "", [], {})
+        }
+        declared = reproducibility.get("declared_constants")
+        if isinstance(declared, dict):
+            # Preserve names and compact scalar/list values; the full values
+            # remain available in methods/method_reproducibility_contract.json.
+            repro_view["declared_constants"] = {
+                str(name): _compact_text(value, 240)
+                for name, value in declared.items()
+            }
+        components = reproducibility.get("all_implemented_components")
+        if isinstance(components, list):
+            repro_view["all_implemented_components_preview"] = [
+                _compact_text(item, 180) for item in components[:24]
+            ]
+            repro_view["all_implemented_components_count"] = len(components)
+            repro_view["all_implemented_components_reference"] = (
+                "methods/method_reproducibility_contract.json"
+            )
+        compact["reproducibility_contract"] = repro_view
+    return compact
+
+
 def _compact_writing_context(
     section: str,
     writing_context: dict[str, Any],
@@ -614,7 +699,9 @@ def _compact_writing_context(
     if section == "data":
         compact_pack["data_writing_contract"] = pack.get("data_writing_contract") or {}
     elif section == "methods":
-        compact_pack["method_writing_contract"] = pack.get("method_writing_contract") or {}
+        compact_pack["method_writing_contract"] = _compact_method_writing_contract(
+            pack.get("method_writing_contract") or {}
+        )
     if section in {"results", "discussion"}:
         compact_pack["model_comparison_contract"] = pack.get("model_comparison_contract") or {}
     compact_matrices: dict[str, Any] = {}
@@ -668,6 +755,23 @@ def _compact_writing_context(
             if not current.get("source_path") and item.get("source_path"):
                 current["source_path"] = item.get("source_path")
         compact_code_rows = list(compact_code_by_path.values())
+        if len(compact_code_rows) > 20:
+            # Keep formula-bearing and non-test provenance first when helper
+            # modules expand the project ledger.  The complete manifest is
+            # still referenced below, so this is packet compaction rather than
+            # loss of audit provenance.
+            ranked_code_rows = sorted(
+                compact_code_rows,
+                key=lambda item: (
+                    -int(item.get("formula_count") or 0),
+                    int("test" in str(item.get("source_path") or "").lower()),
+                    str(item.get("canonical_path") or ""),
+                ),
+            )
+            omitted_code_count = len(ranked_code_rows) - 20
+            compact_code_rows = ranked_code_rows[:20]
+        else:
+            omitted_code_count = 0
 
         compact_stages = []
         for stage in lifecycle.get("stages") or []:
@@ -730,6 +834,7 @@ def _compact_writing_context(
         compact_lifecycles["method_lifecycle"]["stage_owned_code"] = {
             "record_count": len(code_rows),
             "records": compact_code_rows,
+            "omitted_record_count": omitted_code_count,
             "full_ledger_reference": "methods/method_code_manifest.json",
         }
         compact_lifecycles["method_lifecycle"]["figure_code_trace"] = {

@@ -99,7 +99,11 @@ def _metric_semantics(metric: str, *, metric_context: Mapping[str, Any] | None =
 
 def _metric_family(metric: Any) -> str:
     normalized = str(metric or "").strip().lower().replace("-", "_")
-    if normalized in {"f1", "f1_macro", "macro_f1"}:
+    # Controlled audit checks use explicit ``*_diagnostic`` identifiers to
+    # keep them distinct from predictive crop-classification metrics.  They
+    # still belong to the F1 family for the generic validity gate, which
+    # compares the configured method metric with the strict metric contract.
+    if normalized in {"f1", "f1_macro", "macro_f1", "f1_diagnostic"}:
         return "f1"
     if normalized in {"auc", "roc_auc"}:
         return "auc"

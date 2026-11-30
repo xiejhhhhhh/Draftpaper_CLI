@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import json
+import subprocess
 import zipfile
+from io import BytesIO
 from pathlib import Path
 
 import pytest
@@ -10,6 +12,7 @@ from pypdf import PdfWriter
 from draftpaper_cli.independent_review import (
     IndependentReviewError,
     SCORE_DIMENSIONS,
+    _compile_anonymous_review_pdf,
     assess_manuscript_quality_release,
     prepare_independent_manuscript_review,
     record_independent_manuscript_review,
@@ -68,9 +71,15 @@ def _report(bundle_hash: str, session: str, recommendation: str = "minor_revisio
 
 
 def test_two_reviewers_inspect_one_frozen_generated_manuscript_without_baseline(tmp_path: Path) -> None:
+    from draftpaper_cli.final_manuscript_confirmation import (
+        FinalManuscriptConfirmationError, _ArtifactSnapshot, _validate_bundle_zip,
+    )
+
     project = _project(tmp_path)
     prepared = prepare_independent_manuscript_review(project)
     manifest = json.loads((project / "quality_checks" / "blind_reviews" / "submission_bundle_manifest.json").read_text(encoding="utf-8"))
+    assert "evidence" in manifest["frozen_artifacts"]
+    assert manifest["frozen_artifacts"]["evidence"] == []
     zip_path = project / prepared["bundle"]
     with zipfile.ZipFile(zip_path) as archive:
         names = set(archive.namelist())
@@ -79,11 +88,25 @@ def test_two_reviewers_inspect_one_frozen_generated_manuscript_without_baseline(
             for group in manifest["frozen_artifacts"].values()
             for record in group
         ]
-        assert names == {record["path"] for record in frozen_records}
+        assert names == {"bundle_manifest.json", *(record["path"] for record in frozen_records)}
+        public_manifest = json.loads(archive.read("bundle_manifest.json").decode("utf-8"))
+        assert set(public_manifest) == {"schema_version", "bundle_hash", "frozen_artifacts"}
+        assert public_manifest["bundle_hash"] == manifest["bundle_hash"]
+        assert public_manifest["frozen_artifacts"] == manifest["frozen_artifacts"]
         for record in frozen_records:
             payload = archive.read(record["path"])
             assert __import__("hashlib").sha256(payload).hexdigest() == record["sha256"]
             assert len(payload) == record["size_bytes"]
+        snapshots = {name: _ArtifactSnapshot(name, project / name, archive.read(name))
+                     for name in names - {"bundle_manifest.json"}}
+        tampered = BytesIO()
+        with zipfile.ZipFile(tampered, "w") as replacement:
+            for name, snapshot in snapshots.items():
+                replacement.writestr(name, snapshot.content)
+            replacement.writestr("bundle_manifest.json", json.dumps(manifest))
+    _validate_bundle_zip(_ArtifactSnapshot(prepared["bundle"], zip_path, zip_path.read_bytes()), manifest, snapshots)
+    with pytest.raises(FinalManuscriptConfirmationError, match="current bound bundle_manifest"):
+        _validate_bundle_zip(_ArtifactSnapshot(prepared["bundle"], zip_path, tampered.getvalue()), manifest, snapshots)
     assert {
         "latex/main.pdf",
         "latex/main.tex",
@@ -93,7 +116,7 @@ def test_two_reviewers_inspect_one_frozen_generated_manuscript_without_baseline(
     assert "core_evidence/core_evidence_report.json" not in names
     assert "results/promoted_evidence_snapshot.json" not in names
     assert "references/reference_registry.json" not in names
-    assert "bundle_manifest.json" not in names
+    assert "bundle_manifest.json" in names
     assert not any("baseline" in name.lower() or "original" in name.lower() for name in names)
     assert not any("quality_report" in name.lower() or "audit" in name.lower() for name in names)
     assert "not the ZIP container byte hash" in manifest["bundle_hash_semantics"]
@@ -320,3 +343,24 @@ def test_anonymous_review_tex_redacts_section_acknowledgment_and_repository_url(
     assert "author@example.org" not in rendered
     assert "github.com/example/project" not in rendered
     assert "Withheld for anonymous review" in rendered
+
+
+def test_anonymous_review_copies_latex_supplementary_sources(tmp_path: Path, monkeypatch) -> None:
+    project = _project(tmp_path)
+    (project / "latex" / "library.bib").write_text("@article{A,title={A}}\n", encoding="utf-8")
+    supplementary = project / "latex" / "supplementary" / "tables" / "table_S1.tex"
+    supplementary.parent.mkdir(parents=True, exist_ok=True)
+    supplementary.write_text("\\begin{table}Supplement\\end{table}\n", encoding="utf-8")
+    supplementary.with_name("private_report.json").write_text("{}\n", encoding="utf-8")
+
+    def compile_fixture(command, *, cwd, **_):
+        (cwd / "main.pdf").write_bytes((project / "latex" / "main.pdf").read_bytes())
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    monkeypatch.setattr("draftpaper_cli.independent_review._find_latex_executable", lambda _: "fixture-latex")
+    monkeypatch.setattr("draftpaper_cli.independent_review.subprocess.run", compile_fixture)
+    _compile_anonymous_review_pdf(project, [])
+
+    copied = project / "quality_checks" / "blind_reviews" / "anonymous_build" / "supplementary" / "tables" / "table_S1.tex"
+    assert copied.is_file()
+    assert not copied.with_name("private_report.json").exists()

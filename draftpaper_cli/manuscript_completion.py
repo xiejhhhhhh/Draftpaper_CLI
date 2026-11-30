@@ -700,6 +700,30 @@ def _write_candidate_overlay(
     result_artifacts = sections_dir / "result_artifacts.tex"
     if not result_artifacts.is_file():
         result_artifacts.write_text("% No derived result artifacts were supplied.\n", encoding="utf-8", newline="")
+    # The completion overlay is compiled from a packet-local LaTeX directory.
+    # Copy declared table dependencies that canonical sections reference via
+    # ``../results`` or ``supplementary`` so the preview exercises the same
+    # manuscript source rather than failing on a missing auxiliary fragment.
+    dependency_targets = [
+        (
+            Path("results") / "tables",
+            [
+                Path("results") / "tables",
+                Path("latex") / "tables",
+                Path("latex") / "supplementary" / "tables",
+            ],
+        ),
+        (Path("supplementary") / "tables", [Path("latex") / "supplementary" / "tables"]),
+    ]
+    for source_rel, target_rels in dependency_targets:
+        source_dir = root / source_rel
+        if not source_dir.is_dir():
+            continue
+        for target_rel in target_rels:
+            target_dir = packet_dir / "candidate" / target_rel
+            target_dir.mkdir(parents=True, exist_ok=True)
+            for table_path in source_dir.glob("*.tex"):
+                shutil.copyfile(table_path, target_dir / table_path.name)
     main_source = root / "latex" / "main.tex"
     if main_source.is_file():
         main_text = main_source.read_text(encoding="utf-8-sig")

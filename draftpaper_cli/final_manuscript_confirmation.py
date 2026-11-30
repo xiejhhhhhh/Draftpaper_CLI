@@ -15,7 +15,9 @@ from .evidence_snapshot import EvidenceSnapshotMismatch, validate_citation_audit
 from .html_utils import write_html_report
 from .independent_review import (
     IndependentReviewError,
+    REVIEWER_ARCHIVE_MANIFEST,
     derive_independent_review_decision,
+    reviewer_archive_manifest,
     validate_independent_review_content,
 )
 from .project_scaffold import _write_json, utc_now
@@ -365,7 +367,11 @@ def _validate_bundle_zip(
         raise FinalManuscriptConfirmationError(
             "Independent review bundle ZIP bundle_manifest.json is malformed."
         ) from exc
-    if embedded != manifest:
+    archive_schema = manifest.get("archive_manifest_schema")
+    if archive_schema not in (None, REVIEWER_ARCHIVE_MANIFEST):
+        raise FinalManuscriptConfirmationError("Independent review bundle ZIP has an unknown manifest schema.")
+    expected = reviewer_archive_manifest(manifest) if archive_schema == REVIEWER_ARCHIVE_MANIFEST else manifest
+    if embedded != expected:
         raise FinalManuscriptConfirmationError(
             "Independent review bundle ZIP does not contain the current bound bundle_manifest.json."
         )

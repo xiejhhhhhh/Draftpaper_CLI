@@ -32,6 +32,25 @@ from draftpaper_cli.revision_cycle import begin_revision_cycle, prepare_revision
 from tests.helpers import write_core_evidence_pass
 
 
+def test_supplementary_table_edit_invalidates_existing_pdf(tmp_path: Path) -> None:
+    from draftpaper_cli.latex_assembly import _pdf_compile_input_hashes, pdf_compile_is_current
+
+    sources = [tmp_path / prefix / "tables/table_S1.tex" for prefix in ("supplementary", "latex/supplementary")]
+    for table in sources:
+        table.parent.mkdir(parents=True)
+        table.write_bytes(b"reviewed table")
+    pdf = tmp_path / "latex/main.pdf"
+    pdf.write_bytes(b"compiled pdf")
+    pdf.with_suffix(".tex").write_text("Manuscript source\n", encoding="utf-8")
+    manifest = {"status": "success", "pdf_sha256": hashlib.sha256(pdf.read_bytes()).hexdigest(),
+                "input_artifact_hashes": _pdf_compile_input_hashes(tmp_path)}
+    assert pdf_compile_is_current(tmp_path, manifest)
+    for table in sources:
+        table.write_bytes(b"changed table")
+        assert not pdf_compile_is_current(tmp_path, manifest)
+        table.write_bytes(b"reviewed table")
+
+
 SAMPLE_ITEMS = [
     {
         "title": "Transformer models for active galactic nuclei outburst prediction",
@@ -216,6 +235,32 @@ class LatexAssemblyTests(unittest.TestCase):
                 },
                 "",
             )
+
+    def test_supplementary_table_inputs_are_materialized_and_validated(self) -> None:
+        from draftpaper_cli.latex_assembly import _copy_sections, _validate_result_cross_references
+
+        with tempfile.TemporaryDirectory() as tmp:
+            project_path = Path(tmp)
+            table_path = project_path / "supplementary" / "tables" / "table_S2_controlled.tex"
+            table_path.parent.mkdir(parents=True, exist_ok=True)
+            table_path.write_text(
+                "\\begin{table}\\caption{Controlled tests.}"
+                "\\label{tab:controlled-audit-tests}\\end{table}\n",
+                encoding="utf-8",
+            )
+            source = (
+                "Table~\\ref{tab:controlled-audit-tests} reports the scenarios.\n"
+                "\\input{supplementary/tables/table_S2_controlled}\n"
+            )
+
+            _validate_result_cross_references(project_path, {"results": source}, "")
+            _copy_sections(project_path, {"results": source})
+
+            rendered = (project_path / "latex" / "sections" / "results.tex").read_text(encoding="utf-8")
+            materialized = project_path / "latex" / "supplementary" / "tables" / "table_S2_controlled.tex"
+            self.assertEqual(rendered, source)
+            self.assertTrue(materialized.is_file())
+            self.assertIn(r"\label{tab:controlled-audit-tests}", materialized.read_text(encoding="utf-8"))
 
     def test_aastex_metadata_without_authors_receives_review_placeholder_affiliation(self) -> None:
         from draftpaper_cli.latex_assembly import _apply_manuscript_metadata, _ensure_aastex_author_block
