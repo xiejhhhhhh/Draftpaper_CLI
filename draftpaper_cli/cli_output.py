@@ -126,4 +126,22 @@ def compact_payload(payload: Any) -> Any:
         "artifact_paths": _artifact_paths(payload),
         "verified_next_action": next_action,
     }
+    provider_report = payload.get("literature_provider_report")
+    literature_plan = payload.get("literature_plan")
+    if isinstance(literature_plan, dict):
+        result["literature_plan"] = {
+            key: literature_plan[key]
+            for key in ("status", "source", "missing", "clarification_zh", "clarification_en", "path")
+            if literature_plan.get(key)
+        }
+    scope_screening = payload.get("research_scope_screening")
+    if isinstance(scope_screening, dict):
+        result["research_scope_screening"] = scope_screening
+    if isinstance(provider_report, str) and provider_report:
+        # A successful write can still contain no works and incomplete discovery.
+        result["literature_provider_report"] = provider_report
+        for key, value_type in (("item_count", int), ("provider_status", str), ("partial_provider_failure", bool)):
+            value = payload.get(key)
+            if type(value) is value_type:
+                result[key] = value
     return {key: value for key, value in result.items() if value not in (None, [], {})}

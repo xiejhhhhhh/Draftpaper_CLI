@@ -5,11 +5,14 @@ from __future__ import annotations
 import hashlib
 import json
 import shutil
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
-from .literature_relevance import score_reference
-from .paper_identity_resolution import revalidate_identity_after_fetch
+from .literature_relevance import apply_relevance_gate, score_reference
+from .literature_research_queries import METHOD, research_scope_assessment
+from .literature_pdf_abstract import without_unverified_pdf_abstract
+from .paper_identity_resolution import IDENTITY_CANDIDATE_LIMIT_EXCEEDED, IDENTITY_SCHEMA, revalidate_identity_after_fetch
 from .project_scaffold import _write_json, utc_now
 from .project_state import load_project
 
@@ -17,6 +20,7 @@ from .project_state import load_project
 POSTFETCH_SCHEMA = "dpl.postfetch_relevance_assessment.v1"
 POSTFETCH_REPORT = "references/postfetch_relevance_report.json"
 QUARANTINED_CANDIDATES = "references/quarantined_literature_candidates.json"
+READABLE_MATERIAL_MISSING = "readable_material_missing"
 
 
 def _canonical_hash(payload: Any) -> str:
@@ -41,9 +45,12 @@ def _file_sha256(path: Path) -> str:
     return "sha256:" + digest.hexdigest()
 
 
-def _quarantine_generated_fetches(project: Path, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _quarantine_generated_fetches(
+    project: Path, items: list[dict[str, Any]], *, protected_paths: Iterable[str] = (),
+) -> list[dict[str, Any]]:
     records: list[dict[str, Any]] = []
     fulltext_root = (project / "references" / "fulltext").resolve()
+    protected = {Path(project, path).resolve() for path in protected_paths if path}
     for item in items:
         relative = str(item.get("paper_fetch_markdown_path") or "")
         if not relative:
@@ -55,6 +62,9 @@ def _quarantine_generated_fetches(project: Path, items: list[dict[str, Any]]) ->
             continue
         resolved_source = source.resolve()
         if fulltext_root not in resolved_source.parents:
+            continue
+        if resolved_source in protected:
+            item["quarantine_artifact_preservation"] = "shared_or_reused_path"
             continue
         digest = _file_sha256(resolved_source)
         target = project / "references" / "quarantine" / "rejected_candidates" / digest.removeprefix("sha256:")[:32] / source.name
@@ -81,7 +91,7 @@ def _quarantine_generated_fetches(project: Path, items: list[dict[str, Any]]) ->
 
 
 def assess_postfetch_candidate(item: dict[str, Any], contract: dict[str, Any]) -> dict[str, Any]:
-    value = revalidate_identity_after_fetch(item)
+    value = without_unverified_pdf_abstract(revalidate_identity_after_fetch(item))
     scoring_value = dict(value)
     resolved_metadata = value.get("paper_fetch_resolved_metadata")
     if isinstance(resolved_metadata, dict):
@@ -91,23 +101,46 @@ def assess_postfetch_candidate(item: dict[str, Any], contract: dict[str, Any]) -
     scores = score_reference(scoring_value, contract)
     value.update(scores)
     identity_status = str(value.get("identity_resolution_status") or "unresolved")
+    identity_receipt = value.get("identity_resolution_receipt")
+    identity_receipt = identity_receipt if isinstance(identity_receipt, dict) else {}
     prefetch_state = str(value.get("gate_state") or value.get("candidate_state") or "review_required")
+    scoped = research_scope_assessment(scoring_value, contract)
+    scoped_gate: dict[str, Any] = {}
+    if scoped is not None:
+        allowed, rejected = apply_relevance_gate([scoring_value], contract)
+        scoped_gate = (allowed or rejected)[0]
+        for name in ("research_scope_assessment", "research_evidence_scope", "discipline_assessment", "topic_evidence", "topic_relevance_score"):
+            value[name] = scoped_gate[name]
+        scores = scoped_gate
     discipline_state = str(scores["discipline_assessment"].get("state") or "review_required")
     topic_score = float(scores.get("topic_relevance_score") or 0.0)
-    fetch_decision = value.get("fulltext_fetch_decision") if isinstance(value.get("fulltext_fetch_decision"), dict) else {}
+    focus_status = scores["topic_evidence"].get("default_topic_focus", {}).get("status")
+    decision_value = value.get("fulltext_fetch_decision")
+    fetch_decision = decision_value if isinstance(decision_value, dict) else {}
     fetch_required = bool(fetch_decision.get("fetch"))
     reasons: list[str] = []
 
     if identity_status == "mismatch":
         state = "rejected_identity_mismatch"
         reasons.append("identity_mismatch")
-    elif identity_status in {"ambiguous", "unresolved", "provider_degraded", "no_access", "rate_limited"}:
+    elif (identity_status in {"ambiguous", "unresolved", "provider_degraded", "no_access", "rate_limited"}
+          or scoped is not None and identity_status not in {"resolved_exact", "resolved_probable"}):
         state = "review_required"
         reasons.append(f"identity_{identity_status}")
-    elif discipline_state == "rejected":
+        if (identity_status == "unresolved" and identity_receipt.get("schema_version") == IDENTITY_SCHEMA
+                and identity_receipt.get("status") == identity_status
+                and identity_receipt.get("reason_codes") == [IDENTITY_CANDIDATE_LIMIT_EXCEEDED]):
+            reasons.append(IDENTITY_CANDIDATE_LIMIT_EXCEEDED)
+    elif scoped is not None and scoped_gate["gate_state"] == "rejected":
+        state = "rejected_discipline_mismatch" if "discipline_mismatch" in scoped_gate["rejection_codes"] else "rejected_topic_mismatch"
+        reasons.extend(scoped_gate["rejection_codes"])
+    elif scoped is None and discipline_state == "rejected":
         state = "rejected_discipline_mismatch"
         reasons.extend(str(value) for value in scores["discipline_assessment"].get("reason_codes") or [])
-    elif topic_score < 0.35 or scores["topic_evidence"].get("generic_only_match"):
+    elif scoped is None and focus_status == "subject_missing" and prefetch_state != "curated_unverified":
+        state = "rejected_topic_mismatch"
+        reasons.append("topic_subject_mismatch")
+    elif scoped is None and (topic_score < 0.35 or scores["topic_evidence"].get("generic_only_match")):
         state = "rejected_topic_mismatch"
         reasons.append("topic_mismatch_after_fetch")
     elif fetch_required and not _has_evidence(value):
@@ -118,6 +151,19 @@ def assess_postfetch_candidate(item: dict[str, Any], contract: dict[str, Any]) -
         else:
             state = "rejected_insufficient_evidence"
             reasons.append("required_fulltext_evidence_unavailable")
+    elif scoped is not None:
+        if scoped_gate["gate_state"] != "accepted":
+            state = "review_required"
+            reasons.extend(scoped_gate.get("review_codes") or ["research_scope_not_resolved"])
+        elif scoped["purpose"] == METHOD:
+            state = "accepted_context_only"
+            reasons.append("verified_method_background_only")
+        else:
+            state = "accepted_active"
+            reasons.append("verified_primary_evidence_scope")
+    elif focus_status == "subject_only" and prefetch_state != "curated_unverified":
+        state = "review_required"
+        reasons.append("topic_task_or_method_unverified")
     elif prefetch_state in {"curated_unverified", "review_required"}:
         role = str(scores["discipline_assessment"].get("cross_discipline_role") or "")
         if role and topic_score >= 0.55 and _has_evidence(value):
@@ -132,6 +178,9 @@ def assess_postfetch_candidate(item: dict[str, Any], contract: dict[str, Any]) -
     elif topic_score < 0.55 or discipline_state == "review_required":
         state = "review_required"
         reasons.append("postfetch_borderline")
+    elif not _has_evidence(value):
+        state = "review_required"
+        reasons.append(READABLE_MATERIAL_MISSING)
     else:
         state = "accepted_active"
         reasons.append("postfetch_topic_discipline_identity_passed")
@@ -141,9 +190,13 @@ def assess_postfetch_candidate(item: dict[str, Any], contract: dict[str, Any]) -
         "accepted_context_only": "context_only",
         "review_required": "not_eligible_pending_review",
     }.get(state, "not_eligible")
+    if scoped is not None and state in {"accepted_active", "accepted_context_only"}:
+        for field in ("title", "authors", "year", "publication"):
+            if scoring_value.get(field):
+                value[field] = scoring_value[field]
     assessment = {
         "schema_version": POSTFETCH_SCHEMA,
-        "candidate_id": str((value.get("identity_resolution_receipt") or {}).get("candidate_id") or ""),
+        "candidate_id": str(identity_receipt.get("candidate_id") or ""),
         "work_id": str(value.get("resolved_work_id") or value.get("work_id") or ""),
         "status": state,
         "reason_codes": list(dict.fromkeys(reasons)),
@@ -160,10 +213,13 @@ def assess_postfetch_candidate(item: dict[str, Any], contract: dict[str, Any]) -
                 "pdf_text_excerpt": value.get("pdf_text_excerpt"),
                 "identity_status": identity_status,
                 "fetch_decision_hash": fetch_decision.get("decision_hash"),
+                **({"research_scope": scoped} if scoped is not None else {}),
             }
         ),
         "generated_at": utc_now(),
     }
+    if scoped is not None:
+        assessment["research_scope"] = scoped
     value["postfetch_relevance"] = assessment
     value["postfetch_state"] = state
     value["citation_eligibility"] = eligibility
@@ -177,6 +233,7 @@ def assess_postfetch_candidates(
     contract: dict[str, Any],
     *,
     prefetch_rejected: list[dict[str, Any]] | None = None,
+    reused_paths: Iterable[str] = (),
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
     state = load_project(project)
     assessed = [assess_postfetch_candidate(item, contract) for item in items]
@@ -194,7 +251,11 @@ def assess_postfetch_candidates(
         ],
         *inactive,
     ]
-    quarantine_artifacts = _quarantine_generated_fetches(state.path, quarantine)
+    quarantine_artifacts = _quarantine_generated_fetches(
+        state.path, quarantine, protected_paths=(
+            *reused_paths, *(str(item.get("paper_fetch_markdown_path") or "") for item in active),
+        ),
+    )
     status_counts: dict[str, int] = {}
     for item in [*active, *quarantine]:
         status = str(item.get("postfetch_state") or "unknown")

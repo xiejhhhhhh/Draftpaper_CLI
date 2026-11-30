@@ -63,6 +63,12 @@ class CommandSpec:
             object.__setattr__(self, "allowed_read_globs", ("**/*",))
         if not self.allowed_write_globs:
             object.__setattr__(self, "allowed_write_globs", _stage_write_globs(self.formal_stage) if self.mutates_project else ())
+        literature_writer = self.formal_stage == "references" or any(
+            pattern in {"references/**", "references/reference_usage_plan.json"}
+            for pattern in self.allowed_write_globs
+        )
+        if self.mutates_project and literature_writer:
+            object.__setattr__(self, "allowed_write_globs", tuple(dict.fromkeys((*self.allowed_write_globs, *_LITERATURE_TRANSACTION_WRITES))))
         if self.protected_action and self.confirmation_policy == "none":
             object.__setattr__(self, "confirmation_policy", "human_only")
         if not self.input_schema:
@@ -73,6 +79,14 @@ class CommandSpec:
         if self.mcp_exposed is None:
             object.__setattr__(self, "mcp_exposed", not self.manual_only and risk not in {"human_checkpoint", "destructive_admin"})
 
+
+_LITERATURE_TRANSACTION_WRITES = (
+    ".draftpaper/literature_transaction.json",
+    ".draftpaper/literature-transactions/**",
+    ".draftpaper/literature-requests/*.json",
+    "references/literature_commit.json",
+    "references/literature_output_manifest.json",
+)
 
 _COMMON_MANAGED_WRITES = (
     "project.json",
@@ -384,6 +398,9 @@ COMMAND_SPECS = {
             ),
         ),
         CommandSpec("build-reference-registry", "reference_coordinator", True, "references", "bibliography", "build_reference_registry", (("project", "project"),)),
+        CommandSpec("build-reference-usage-plan", "reference_coordinator", True, "references", "reference_usage", "build_reference_usage_plan", (("project", "project"),), allowed_write_globs=("references/reference_usage_plan.json", *_COMMON_MANAGED_WRITES)),
+        CommandSpec("prepare-literature-analysis", "reference_coordinator", True, "references", "literature_analysis_dependencies", "prepare_literature_analysis", (("project", "project"), ("work_id", "work_id"), ("request_file", "request_file"), ("summary_field", "summary_field"), ("attachment_read_budget", "attachment_read_budget")), allowed_write_globs=("references/analysis_proposals/*.json", *_COMMON_MANAGED_WRITES)),
+        CommandSpec("apply-literature-analysis", "reference_coordinator", True, "references", "literature_analysis_dependencies", "apply_literature_analysis", (("project", "project"), ("proposal_file", "proposal_file"), ("binding_hash", "binding_hash"), ("attachment_read_budget", "attachment_read_budget")), allowed_write_globs=("references/**", *_COMMON_MANAGED_WRITES)),
         CommandSpec(
             "add-literature-source",
             "reference_coordinator",
@@ -394,8 +411,10 @@ COMMAND_SPECS = {
             (("project", "project"), ("source_type", "source_type"), ("path", "path"), ("context", "context"), ("recursive", "recursive"), ("copy_attachments", "copy_attachments")),
             allowed_write_globs=("references/**", *_COMMON_MANAGED_WRITES),
         ),
+        CommandSpec("register-zotero-attachment", "reference_coordinator", True, "references", "literature_zotero_attachments", "register_zotero_attachment", (("project", "project"), ("work_id", "work_id"), ("zotero_key", "zotero_key"), ("path", "path"), ("source_id", "source_id"), ("attachment_read_budget", "attachment_read_budget")), allowed_write_globs=("references/**", *_COMMON_MANAGED_WRITES)),
+        CommandSpec("register-local-attachment", "reference_coordinator", True, "references", "literature_local_attachments", "register_local_attachment", (("project", "project"), ("work_id", "work_id"), ("path", "path"), ("expected_content_sha256", "expected_content_sha256"), ("source_id", "source_id"), ("attachment_read_budget", "attachment_read_budget"), ("previous_content_sha256", "previous_content_sha256")), allowed_write_globs=("references/**", *_COMMON_MANAGED_WRITES)),
         CommandSpec("list-literature-sources", "reference_coordinator", False, "references", "literature_sources", "list_literature_sources", (("project", "project"),)),
-        CommandSpec("collect-literature", "reference_coordinator", True, "references", "literature_sources", "collect_literature_sources", (("project", "project"),)),
+        CommandSpec("collect-literature", "reference_coordinator", True, "references", "literature_sources", "collect_literature_sources", (("project", "project"),), allowed_write_globs=("references/**", *_COMMON_MANAGED_WRITES)),
         CommandSpec("reconcile-literature", "reference_coordinator", True, "references", "literature_sources", "reconcile_literature_sources", (("project", "project"),)),
         CommandSpec("review-literature-coverage", "reference_coordinator", True, "references", "literature_coverage", "review_literature_coverage", (("project", "project"),)),
         CommandSpec("prepare-literature-admission", "reference_coordinator", True, "references", "literature_admission", "build_literature_admission_packet", (("project", "project"),), allowed_write_globs=("references/**", *_COMMON_MANAGED_WRITES)),
@@ -447,6 +466,7 @@ COMMAND_SPECS = {
                         "references/reference_registry.json",
                         "references/literature_relevance_report.json",
                         "references/supplemental_bibliography_merge_report.json",
+                        *_LITERATURE_TRANSACTION_WRITES,
                     )
                 )
             ),
@@ -477,7 +497,7 @@ assess-figure-publication-quality assess-functional-quality-release assess-manus
 assess-method-feasibility assess-paper-quality-parity assess-plugin-sufficiency assess-publication-readiness
 assess-research-plan-feasibility assess-result-support assess-result-validity assess-review-rules audit-citations
 audit-project-capabilities bootstrap-discipline-foundation build-argument-matrices build-code-provenance
-build-data-context build-method-context build-panel-contracts build-paper-narrative build-reference-registry
+build-data-context build-method-context build-panel-contracts build-paper-narrative build-reference-registry build-reference-usage-plan
  add-literature-source list-literature-sources collect-literature reconcile-literature review-literature-coverage prepare-literature-admission activate-literature-corpus confirm-literature-corpus record-remote-parser-consent parse-literature-document benchmark-literature-quality benchmark-document-parsers
 audit-literature-integrity sync-literature-sources apply-literature-sync repair-literature-identities migrate-literature-index rollback-literature-migration rebuild-literature-index quarantine-orphan-literature rollback-orphan-literature parse-literature-source-documents
 build-results-synthesis build-section-lifecycles capture-discipline-learning checkpoint classify-code-ownership
@@ -924,6 +944,22 @@ COMMAND_SPECS.update({
         (("project", "project"), ("apply", "apply")),
         allowed_write_globs=("references/**", *_COMMON_MANAGED_WRITES),
     ),
+    "recover-literature-request": CommandSpec(
+        "recover-literature-request", "reference_coordinator", True, "references",
+        "literature_request_recovery", "recover_literature_request",
+        (("project", "project"), ("request_id", "request_id"), ("apply", "apply"), ("packet_hash", "packet_hash"), ("acknowledge_duplicate_risk", "acknowledge_duplicate_risk")),
+        manual_only=True,
+        allowed_write_globs=(".draftpaper/literature-requests/*.json", ".draftpaper/literature-request-recoveries/*.json", *_COMMON_MANAGED_WRITES),
+    ),
+    "request-literature-fulltext": CommandSpec(
+        "request-literature-fulltext", "reference_coordinator", True, "references",
+        "paper_fetch_adapter", "request_literature_fulltext",
+        (("project", "project"), ("work_id", "work_id"), ("allow_network", "allow_network"), ("document_class", "document_class"), ("timeout", "timeout")),
+        risk_level="network_external",
+        resource_class="network_io",
+        timeout_seconds=600,
+        allowed_write_globs=("references/**", *_COMMON_MANAGED_WRITES),
+    ),
     "migrate-literature-index": CommandSpec(
         "migrate-literature-index",
         "reference_coordinator",
@@ -953,7 +989,8 @@ COMMAND_SPECS.update({
         "references",
         "literature_merge",
         "rebuild_literature_index",
-        (("project", "project"),),
+        (("project", "project"), ("attachment_read_budget", "attachment_read_budget"), ("reading_plan", "reading_plan"),
+         ("record_reading_plan", "record_reading_plan")),
         # A rebuild refreshes the entire derived literature projection bundle:
         # registry, bibliography contract, snapshot, teaching corpus manifest,
         # summary index, and per-paper detail pages.  Limiting this command to

@@ -4,15 +4,19 @@ from __future__ import annotations
 
 import hashlib
 import json
-import shutil
+import re
 import tempfile
 from collections import Counter
 from collections.abc import Mapping
 from html import escape
 from pathlib import Path
+from .state_kernel import atomic_write_bytes
 from typing import Any
 
 from .literature_scoring import identify_legacy_zero_scores
+from .literature_metrics import citation_count_origin
+from .literature_review_model import _public_provenance
+from .postfetch_relevance import READABLE_MATERIAL_MISSING
 
 LOCALES = {
     "en": {
@@ -55,6 +59,9 @@ LOCALES = {
         "quarantine_heading": "Excluded and quarantined candidates",
         "quarantine_reason": "Exclusion reason",
         "recovery_route": "Recovery route",
+        "material_pending_heading": "Candidates awaiting material",
+        "material_pending_state": "Identity checked; readable material missing",
+        "material_pending_action": "Keep as a candidate until authorized material is supplied and reviewed.",
         "code_sources": "GitHub/Zenodo code sources",
         "context": "Context",
         "search_context": "Search context",
@@ -71,6 +78,8 @@ LOCALES = {
         "query_provenance": "Query provenance",
         "recommended_section": "Recommended section",
         "abstract": "Abstract Summary",
+        "original_text": "Original",
+        "historical_analysis": "Saved historical reading (not reverified)",
         "reading_notes": "Structured Reading Notes",
         "read_status": "Read Status",
         "research_question": "Research Question",
@@ -95,6 +104,11 @@ LOCALES = {
         "formal_learning_portal": "Open the linked learning portal",
         "not_available": "n/a",
         "not_evaluated": "not evaluated",
+        "partial_inputs": "Partial inputs",
+        "citation_observation": "Citation count observation",
+        "citation_retrieved": "Retrieved",
+        "citation_not_supplied": "Not supplied",
+        "citation_time_unknown": "Not recorded",
         "language_zh": "中文",
         "language_en": "English",
     },
@@ -138,6 +152,9 @@ LOCALES = {
         "quarantine_heading": "已排除及隔离候选",
         "quarantine_reason": "排除原因",
         "recovery_route": "恢复路线",
+        "material_pending_heading": "待补材料的候选",
+        "material_pending_state": "身份已核验，仍缺可读材料",
+        "material_pending_action": "保留为候选，补入获授权材料并复核后再使用。",
         "code_sources": "GitHub/Zenodo 代码来源",
         "context": "用途上下文",
         "search_context": "检索上下文",
@@ -154,6 +171,8 @@ LOCALES = {
         "query_provenance": "检索溯源",
         "recommended_section": "建议使用章节",
         "abstract": "摘要概览",
+        "original_text": "原文",
+        "historical_analysis": "已存历史解读（未重新核验）",
         "reading_notes": "结构化阅读笔记",
         "read_status": "阅读状态",
         "research_question": "研究问题",
@@ -178,6 +197,11 @@ LOCALES = {
         "formal_learning_portal": "打开关联学习门户",
         "not_available": "不适用",
         "not_evaluated": "尚未评估",
+        "partial_inputs": "部分依据",
+        "citation_observation": "引用次数观测",
+        "citation_retrieved": "获取时间",
+        "citation_not_supplied": "未提供",
+        "citation_time_unknown": "未记录",
         "language_zh": "中文",
         "language_en": "English",
     },
@@ -290,7 +314,18 @@ def _load_verified_teaching_enrichment(
     return by_key
 
 
-def _localized_teaching_value(value: Any) -> str:
+def _localized_teaching_value(value: Any, *, mark_original: bool = False) -> str:
+    if mark_original:
+        from .literature_review_model import _localized
+
+        value = _localized(value)
+        zh, en = value["zh-CN"], value["en"]
+        if bool(zh) != bool(en):
+            language = "zh-CN" if zh else "en"
+            return (
+                f'<p data-original-language="{language}" lang="{language}">'
+                f'<small data-i18n="original_text">Original</small> ({language})<br>{escape(zh or en)}</p>'
+            )
     if not isinstance(value, Mapping):
         return f"<p>{escape(str(value or ''))}</p>"
     en = str(value.get("en") or value.get("zh-CN") or "")
@@ -340,8 +375,10 @@ def _pipeline_summary(references_dir: Path, active_count: int) -> dict[str, Any]
     fetch = _read_json_object(references_dir / "paper_fetch_manifest.json")
     postfetch = _read_json_object(references_dir / "postfetch_relevance_report.json")
     quarantine = _read_json_object(references_dir / "quarantined_literature_candidates.json")
-    identity_status = identity.get("status_counts") if isinstance(identity.get("status_counts"), dict) else {}
-    postfetch_status = postfetch.get("status_counts") if isinstance(postfetch.get("status_counts"), dict) else {}
+    identity_counts = identity.get("status_counts")
+    postfetch_counts = postfetch.get("status_counts")
+    identity_status = identity_counts if isinstance(identity_counts, dict) else {}
+    postfetch_status = postfetch_counts if isinstance(postfetch_counts, dict) else {}
     review_count = int(postfetch_status.get("review_required") or 0) + int(identity_status.get("ambiguous") or 0)
     return {
         "discovered_candidates": int(prefetch.get("candidate_count") or active_count),
@@ -376,14 +413,33 @@ def _pipeline_summary_html(summary: dict[str, Any]) -> str:
     return f'<section aria-labelledby="pipeline-summary"><h2 id="pipeline-summary" data-i18n="workflow_summary">{LOCALES["en"]["workflow_summary"]}</h2><dl class="pipeline-summary">{rows}</dl></section>'
 
 
-def _quarantine_html(references_dir: Path) -> str:
+def _quarantine_html(references_dir: Path, *, readable_work_ids: frozenset[str] = frozenset()) -> str:
     payload = _read_json_object(references_dir / "quarantined_literature_candidates.json")
     rows: list[str] = []
+    pending: list[str] = []
+    seen_pending: set[str] = set()
     for item in payload.get("items") or []:
         if not isinstance(item, dict):
             continue
-        assessment = item.get("postfetch_relevance") if isinstance(item.get("postfetch_relevance"), dict) else {}
+        assessment_value = item.get("postfetch_relevance")
+        assessment = assessment_value if isinstance(assessment_value, dict) else {}
         reasons = item.get("rejection_codes") or assessment.get("reason_codes") or []
+        if item.get("postfetch_state") == "review_required" and READABLE_MATERIAL_MISSING in reasons:
+            doi = str(item.get("doi") or "").strip()
+            if len(doi) > 240 or not re.fullmatch(r"10\.[0-9]{4,9}/[A-Za-z0-9._();+/:\-]+", doi) or "://" in doi:
+                doi = ""
+            title = str(item.get("title") or "n/a")
+            identity = str(assessment.get("work_id") or doi or title).casefold()
+            if identity in readable_work_ids:
+                continue
+            if identity not in seen_pending:
+                seen_pending.add(identity)
+                pending.append(
+                    f'<li><strong>{escape(title)}</strong>{f" · {escape(doi)}" if doi else ""}: '
+                    f'<span data-i18n="material_pending_state">{escape(LOCALES["en"]["material_pending_state"])}</span>. '
+                    f'<span data-i18n="material_pending_action">{escape(LOCALES["en"]["material_pending_action"])}</span></li>'
+                )
+            continue
         recovery = str((item.get("quarantine_artifact") or {}).get("rollback_route") or "correct identity/topic evidence and rerun search")
         rows.append(
             "<li>"
@@ -395,9 +451,16 @@ def _quarantine_html(references_dir: Path) -> str:
             f'<span data-i18n="recovery_route">{escape(LOCALES["en"]["recovery_route"])}</span>: {escape(recovery)}'
             "</li>"
         )
-    if not rows:
-        return ""
-    return f'<section><h2 data-i18n="quarantine_heading">{LOCALES["en"]["quarantine_heading"]}</h2><ul>{"".join(rows)}</ul></section>'
+    waiting = (
+        f'<section id="pending-material"><h2 data-i18n="material_pending_heading">'
+        f'{LOCALES["en"]["material_pending_heading"]}</h2><ul>{"".join(pending)}</ul></section>'
+        if pending else ""
+    )
+    exclusions = (
+        f'<section><h2 data-i18n="quarantine_heading">{LOCALES["en"]["quarantine_heading"]}</h2><ul>{"".join(rows)}</ul></section>'
+        if rows else ""
+    )
+    return waiting + exclusions
 
 
 def _safe_filename(text: str, fallback: str) -> str:
@@ -415,6 +478,20 @@ def _score_display(item: dict[str, Any], field: str) -> str:
         status = str((item.get("score_status") or {}).get(field) or "not_evaluated")
         return status.replace("_", " ")
     return str(value)
+
+
+def _score_html(item: dict[str, Any], field: str) -> str:
+    value = escape(_score_display(item, field))
+    if item.get(field) is not None and (item.get("score_status") or {}).get(field) == "computed_partial":
+        value += ' · <small data-i18n="partial_inputs">Partial inputs</small>'
+    if field == "citation_weight":
+        origin = citation_count_origin(item)
+        count = escape(str(origin["value"])) if origin["value"] is not None else '<span data-i18n="citation_not_supplied">Not supplied</span>'
+        retrieved = escape(str(origin["retrieved_at"])) if origin["retrieved_at"] else '<span data-i18n="citation_time_unknown">Not recorded</span>'
+        value += ('<details><summary data-i18n="citation_observation">Citation count observation</summary>'
+                  f'<p>{count} · {escape(str(origin["provider"]))}<br>'
+                  f'<span data-i18n="citation_retrieved">Retrieved</span>: {retrieved}</p></details>')
+    return value
 
 
 def _link_html(item: dict[str, Any]) -> str:
@@ -535,6 +612,11 @@ function setDplLocale(locale) {{
   document.querySelectorAll('[data-locale-button]').forEach((node) => {{
     node.setAttribute('aria-pressed', node.dataset.localeButton === chosen ? 'true' : 'false');
   }});
+  document.querySelectorAll('a[data-dpl-language-link]').forEach((link) => {{
+    const params = new URLSearchParams(link.search);
+    params.set('lang', chosen);
+    link.search = params.toString();
+  }});
   try {{ window.localStorage.setItem('draftpaper-locale', chosen); }} catch (error) {{}}
 }}
 function initDplLocale() {{ setDplLocale(dplLocale()); }}
@@ -572,15 +654,46 @@ def _detail_html(
     code_sources_by_work: dict[str, list[dict[str, Any]]],
     snapshot_hash: str = "",
     corpus_hash: str = "",
+    *,
+    localized_content: Mapping[str, Any] | None = None,
 ) -> str:
     locale = locale_payload["en"]
-    summary = item.get("deep_summary") or {}
+    from .literature_analysis_recovery import resolve_review_content
+    from .literature_review_model import _localized, distinct_history_fields, historical_notes_for_display
+
+    _, summary, recovered = resolve_review_content(item)
+    deferred = item.get("review_verification_deferred") is True
+    saved_notice = _localized_teaching_value({
+        "zh-CN": "以下为已存解读，供阅读参考；本轮尚未核验相关材料。",
+        "en": "Saved analysis for reading only; the related material was not verified in this read.",
+    }) if deferred else ""
     enrichment = item.get("teaching_enrichment")
     enrichment = enrichment if isinstance(enrichment, Mapping) else {}
     analysis = enrichment.get("analysis") if isinstance(enrichment.get("analysis"), Mapping) else {}
+    recovered_detail = ""
+    recovered_fields = {}
+    if recovered:
+        source = recovered["source"]
+        recovered_detail = _localized_teaching_value({"zh-CN": "恢复的旧初筛仅供阅读，不是本轮科研核验。",
+                                                     "en": "Recovered historical screening is for reading only, not new scientific verification."})
+        recovered_detail += (
+            _localized_teaching_value(recovered["reading_statement"], mark_original=True)
+            + _localized_teaching_value(recovered["reason"], mark_original=True)
+        )
+        if analysis or recovered["placement"] != "primary":
+            for key, value in recovered["fields"].items():
+                if value != summary.get(key):
+                    recovered_fields[key] = _localized(value)
+                    recovered_detail += (
+                        f'<h3 data-i18n="{escape(key)}">{escape(locale.get(key) or key)}</h3>'
+                        + _localized_teaching_value(value, mark_original=True)
+                    )
+        location = f":{source['line']}" if "line" in source else ""
+        recovered_detail += f'<p><small>{escape(str(source["path"]) + location)} · #{source["record"]} · {escape(source["sha256"])}</small></p>'
+        recovered_detail = '<details><summary>Recovered historical reading / 恢复的旧初筛</summary>' + recovered_detail + '</details>'
     categories = _source_categories(item)
     parse_receipts = json.dumps(item.get("document_parses") or [], ensure_ascii=False, sort_keys=True, indent=2)
-    field_provenance = json.dumps(item.get("field_provenance") or {}, ensure_ascii=False, sort_keys=True, indent=2)
+    field_provenance = json.dumps(_public_provenance(item.get("field_provenance") or {}), ensure_ascii=False, sort_keys=True, indent=2)
     query_provenance = json.dumps(item.get("query_provenance") or [], ensure_ascii=False, sort_keys=True, indent=2)
     rows = [
         ("citation_key", str(item.get("bibtex_key") or "")),
@@ -590,7 +703,7 @@ def _detail_html(
         ("local_locator", str(item.get("local_logical_path") or "n/a")),
         ("file_id", str(item.get("local_file_id") or "n/a")),
         ("metadata", str(item.get("metadata_status") or "unknown")),
-        ("pdf_parser", str(item.get("pdf_read_status") or "not_parsed")),
+        ("pdf_parser", _pdf_display_state(item)),
         (
             "parser_route",
             str((item.get("document_parses") or [{}])[0].get("route") or "n/a")
@@ -618,7 +731,7 @@ def _detail_html(
         ("retention", str(item.get("selection_policy") or "ranked_by_relevance_and_authority")),
         ("citation_weight", _score_display(item, "citation_weight")),
         ("relevance", _score_display(item, "relevance_score")),
-        ("journal_authority", _score_display(item, "journal_score")),
+        ("journal_authority", f"{item.get('publication') or 'Venue unverified'} · {_score_display(item, 'journal_score')}"),
         ("reading_order", str(enrichment.get("reading_order") or "n/a")),
         ("citation_role", ", ".join(str(value) for value in enrichment.get("citation_roles") or ())),
         ("prerequisites", ", ".join(str(value) for value in enrichment.get("prerequisites") or ())),
@@ -626,7 +739,9 @@ def _detail_html(
         ("relevance_to_study", str(summary.get("relevance_to_study") or "")),
     ]
     table_rows = "".join(
-        f'<tr><th data-i18n="{escape(key)}">{escape(locale.get(key, key))}</th><td>{escape(value)}</td></tr>' for key, value in rows
+        f'<tr><th data-i18n="{escape(key)}">{escape(locale.get(key, key))}</th><td>'
+        + (_score_html(item, {"citation_weight": "citation_weight", "relevance": "relevance_score"}[key])
+           if key in {"citation_weight", "relevance"} else escape(value)) + '</td></tr>' for key, value in rows
     )
     # Once every work in the confirmed corpus has a verified Guidance
     # enrichment, do not keep showing older ``deep_summary`` template text in
@@ -656,11 +771,38 @@ def _detail_html(
             ("scientific_results", summary.get("scientific_results") or ""),
             ("limitations", summary.get("limitations") or ""),
             ("relevance_to_study", summary.get("relevance_to_study") or ""),
-            ("pdf_excerpt", summary.get("pdf_excerpt") or "No readable PDF excerpt was available."),
+            ("pdf_excerpt", summary.get("pdf_excerpt") or ("" if deferred else "No readable PDF excerpt was available.")),
         ]
+    if localized_content and not analysis:
+        # The workbench's checked translation may fill a missing locale, but
+        # cannot replace the detail page's own source or another summary tier.
+        for index, (field, value) in enumerate(sections):
+            translated = localized_content.get(field)
+            if not translated:
+                continue
+            original = _localized(value)
+            if any(original.values()) and all(not text or translated.get(lang) == text for lang, text in original.items()):
+                sections[index] = (field, translated)
+    historical_fields = distinct_history_fields(
+        historical_notes_for_display(item).get("fields") or {},
+        {field: _localized(value) for field, value in sections},
+        recovered_fields,
+    )
+    historical_sections = "".join(
+        f'<h3 data-i18n="{escape(key)}">{escape(locale.get(key) or key)}</h3>'
+        + _localized_teaching_value(value, mark_original=True)
+        for key, value in historical_fields.items() if value
+    )
+    historical_detail = (
+        '<details class="historical-notes"><summary data-i18n="historical_analysis">'
+        + escape(locale["historical_analysis"]) + "</summary>" + historical_sections + "</details>"
+        if historical_sections else ""
+    )
     teaching_heading = f'<h2 data-i18n="verified_teaching_analysis">{escape(locale["verified_teaching_analysis"])}</h2>' if analysis else ""
     headings = "".join(
-        f'<h2 data-i18n="{escape(key)}">{escape(locale.get(key, key))}</h2>' + _localized_teaching_value(value) for key, value in sections
+        f'<h2 data-i18n="{escape(key)}">{escape(locale.get(key, key))}</h2>'
+        + _localized_teaching_value(value, mark_original=key != "read_status")
+        for key, value in sections
     )
     evidence_mapping = _teaching_evidence_mapping_html(analysis, locale) if analysis else ""
     snapshot_meta = f'<meta name="draftpaper-snapshot-hash" content="{escape(snapshot_hash, quote=True)}">' if snapshot_hash else ""
@@ -669,7 +811,7 @@ def _detail_html(
     corpus_attr = f' data-teaching-corpus-hash="{escape(corpus_hash, quote=True)}"' if corpus_hash else ""
     return f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8">{snapshot_meta}{corpus_meta}<title>{escape(str(item.get("title") or locale["index_title"]))}</title>{_style()}{_script(locale_payload)}</head>
-<body{snapshot_attr}{corpus_attr}>{_language_switcher()}<p><a href="index.html">{escape(locale["index_heading"])}</a></p>
+<body{snapshot_attr}{corpus_attr}>{_language_switcher()}<p><a href="index.html" data-dpl-language-link data-i18n="index_heading">{escape(locale["index_heading"])}</a></p>
 <h1>{escape(str(item.get("title") or locale["index_title"]))}</h1>
 <table><tbody>{table_rows}</tbody></table>
 <h2 data-i18n="source_records">{escape(locale["source_records"])}</h2>{_source_record_table(item, locale)}
@@ -677,10 +819,43 @@ def _detail_html(
 <h2 data-i18n="recommended_section">{escape(locale["recommended_section"])}</h2><p>{escape({"idea": "introduction", "introduction": "introduction", "data": "data", "methods": "methods"}.get(str(item.get("search_context") or "idea"), "introduction"))}</p>
 <h2 data-i18n="field_provenance">{escape(locale["field_provenance"])}</h2><pre>{escape(field_provenance)}</pre>
   <h2 data-i18n="parse_receipts">{escape(locale["parse_receipts"])}</h2><pre>{escape(parse_receipts)}</pre>
-  {teaching_heading}{headings}{evidence_mapping}
+  {saved_notice}{teaching_heading}{headings}{evidence_mapping}{recovered_detail}{historical_detail}
 <p>{_link_html(item)}</p>
 </body></html>
 """
+
+
+def _pdf_display_state(item: Mapping[str, Any]) -> str:
+    if item.get("parser_state") == "read_budget_exceeded":
+        return "verification_deferred"
+    return str(item.get("pdf_read_status") or "not_parsed")
+
+
+def _generated_summary_html(path: Path) -> bool:
+    with path.open("rb") as handle:
+        head = handle.read(128 * 1024)
+    # The earlier renderer could emit these pages before any snapshot marker.
+    return b'data-i18n="index_heading"' in head or (
+        b'data-i18n="source_records"' in head and b'data-i18n="query_provenance"' in head
+    )
+
+
+def _obsolete_generated_details(references_dir: Path, current: list[str]) -> dict[str, str]:
+    from .literature_transactions import _sha, committed_literature_artifact_hashes
+
+    prefix = "references/literature_summaries/"
+    live = {relative.casefold() for relative in current}
+    result = {}
+    for relative, digest in committed_literature_artifact_hashes(references_dir.parent).items():
+        if not relative.startswith(prefix) or relative.casefold() in live:
+            continue
+        filename = relative.removeprefix(prefix)
+        if filename.casefold() == "index.html" or not re.fullmatch(r"[A-Za-z0-9_-]+\.html", filename):
+            continue
+        target = references_dir / "literature_summaries" / filename
+        if not target.is_symlink() and target.is_file() and _sha(target) == digest and _generated_summary_html(target):
+            result[relative] = digest
+    return result
 
 
 def render_literature_html(
@@ -688,6 +863,8 @@ def render_literature_html(
     items: list[dict[str, Any]],
     *,
     corpus_manifest: dict[str, Any] | None = None,
+    reading: Mapping[str, Any] | None = None,
+    localized_analysis: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> list[str]:
     summary_dir = references_dir / "literature_summaries"
     temporary = Path(tempfile.mkdtemp(prefix="literature_summaries.", dir=str(references_dir)))
@@ -701,20 +878,41 @@ def render_literature_html(
             corpus_manifest,
         )
         pipeline_summary = _pipeline_summary(references_dir, len(items))
+        readable_work_ids = frozenset(
+            str(item["work_id"]).casefold()
+            for item in items if item.get("work_id")
+            and (item.get("abstract") or item.get("pdf_text_excerpt") or item.get("document_parses"))
+            and item.get("evidence_access") != "metadata_only"
+        )
         code_sources_by_work = _load_code_source_records(references_dir)
         source_counts: Counter[str] = Counter()
         source_options: set[str] = set()
         index_rows: list[str] = []
         output_files: list[str] = []
+        destinations: set[str] = set()
         for index, item in enumerate(items, start=1):
             item = dict(item)
             citation_key = str(item.get("bibtex_key") or item.get("citation_key") or "")
-            if citation_key in teaching_enrichment:
+            if item.get("parser_state") == "read_budget_exceeded" or item.get("review_verification_deferred"):
+                item.pop("teaching_enrichment", None)
+            elif citation_key in teaching_enrichment and item.get("evidence_access") != "metadata_only":
                 item["teaching_enrichment"] = teaching_enrichment[citation_key]
             categories = _source_categories(item)
             source_counts.update(categories)
             source_options.update(categories)
-            filename = f"{index:02d}_{_safe_filename(str(item.get('bibtex_key') or ''), 'paper')}.html"
+            raw_destination = str(item.get("summary_detail_path") or "").replace("\\", "/")
+            if raw_destination:
+                prefix = "references/literature_summaries/"
+                filename = raw_destination.removeprefix(prefix)
+                if (not raw_destination.startswith(prefix)
+                        or not re.fullmatch(r"[A-Za-z0-9_-]+\.html", filename)
+                        or filename.casefold() == "index.html"):
+                    raise ValueError("Unsafe registered literature summary destination")
+            else:
+                filename = f"{index:02d}_{_safe_filename(str(item.get('bibtex_key') or ''), 'paper')}.html"
+            if filename.casefold() in destinations:
+                raise ValueError("Duplicate registered literature summary destination")
+            destinations.add(filename.casefold())
             detail_path = temporary / filename
             detail_path.write_text(
                 _detail_html(
@@ -724,13 +922,14 @@ def render_literature_html(
                     code_sources_by_work,
                     snapshot_hash,
                     corpus_hash,
+                    localized_content=(localized_analysis or {}).get(str(item.get("work_id") or "")),
                 ),
                 encoding="utf-8",
             )
             output_files.append(f"references/literature_summaries/{filename}")
-            score_weight = _score_display(item, "citation_weight")
-            relevance = _score_display(item, "relevance_score")
-            journal = _score_display(item, "journal_score")
+            score_weight = _score_html(item, "citation_weight")
+            relevance = _score_html(item, "relevance_score")
+            journal = f"{item.get('publication') or 'Venue unverified'} · {_score_display(item, 'journal_score')}"
             code_source_summary = _code_source_summary(item, code_sources_by_work)
             enrichment = item.get("teaching_enrichment")
             enrichment = enrichment if isinstance(enrichment, Mapping) else {}
@@ -739,12 +938,12 @@ def render_literature_html(
             evidence_status = str(enrichment.get("evidence_status") or "not_verified")
             index_rows.append(
                 f'<tr data-source-categories="{escape("|".join(categories))}"><td>{index}</td>'
-                f'<td><a href="{escape(filename)}">{escape(str(item.get("title") or ""))}</a></td>'
+                f'<td><a href="{escape(filename)}" data-dpl-language-link>{escape(str(item.get("title") or ""))}</a></td>'
                 f"<td>{escape(str(item.get('bibtex_key') or ''))}</td>"
                 f"<td>{escape(', '.join(categories))}</td><td>{escape(str(item.get('reference_origin') or 'external_search'))}</td>"
                 f"<td>{escape(str(item.get('zotero_collection') or 'n/a'))}</td><td>{escape(str(item.get('local_logical_path') or 'n/a'))}</td>"
                 f"<td>{escape(str(item.get('local_file_id') or 'n/a'))}</td><td>{escape(str(item.get('metadata_status') or 'unknown'))}</td>"
-                f"<td>{escape(str(item.get('pdf_read_status') or 'not_parsed'))}</td><td>{escape(str((item.get('document_parses') or [{}])[0].get('route') or 'n/a') if isinstance((item.get('document_parses') or [{}])[0], dict) else 'n/a')}</td>"
+                f"<td>{escape(_pdf_display_state(item))}</td><td>{escape(str((item.get('document_parses') or [{}])[0].get('route') or 'n/a') if isinstance((item.get('document_parses') or [{}])[0], dict) else 'n/a')}</td>"
                 f"<td>{escape(str(item.get('candidate_state') or 'unknown'))}</td><td>{escape(code_source_summary)}</td>"
                 f"<td>{escape(str(item.get('source_provider') or item.get('source') or 'unknown'))}</td>"
                 f"<td>{escape(str(item.get('identity_resolution_status') or 'legacy_not_resolved'))}</td>"
@@ -756,7 +955,7 @@ def render_literature_html(
                 f"<td>{escape('; '.join(item.get('search_queries') or [item.get('search_query') or '']))}</td>"
                 f"<td>{escape(str(item.get('search_query_id') or 'n/a'))}</td><td>{escape(str(item.get('combination_level') or 'n/a'))}</td>"
                 f"<td>{escape(str(item.get('selection_policy') or 'ranked_by_relevance_and_authority'))}</td>"
-                f"<td>{escape(score_weight)}</td><td>{escape(relevance)}</td><td>{escape(journal)}</td></tr>"
+                f"<td>{score_weight}</td><td>{relevance}</td><td>{escape(journal)}</td></tr>"
             )
         source_summary = ", ".join(f"{source}: {count}" for source, count in sorted(source_counts.items())) or "none"
         options = "".join(f'<option value="{escape(source)}">{escape(source)}</option>' for source in sorted(source_options))
@@ -775,36 +974,52 @@ def render_literature_html(
             if teaching_enrichment
             else ""
         )
+        reading_notice = ""
+        if reading and reading.get("plan_version") is not None:
+            from .literature_reading_plan import reading_status_labels
+
+            status, zh, en = reading_status_labels(reading)
+            reading_notice = (
+                f'<p data-reading-status="{status}" data-dpl-localized="true" data-dpl-zh="{escape(zh, quote=True)}" '
+                f'data-dpl-en="{escape(en, quote=True)}">{escape(en)}</p>'
+            )
         index_html = f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8">{snapshot_meta}{corpus_meta}<title data-i18n="index_title">{LOCALES["en"]["index_title"]}</title>{_style()}{_script(LOCALES)}
 <script>function filterSources() {{ const selected = document.getElementById('source-filter').value; document.querySelectorAll('tbody tr[data-source-categories]').forEach((row) => {{ const values = (row.dataset.sourceCategories || '').split('|'); row.style.display = !selected || values.includes(selected) ? '' : 'none'; }}); }}</script>
 </head><body{snapshot_attr}{corpus_attr}>{_language_switcher()}<h1 data-i18n="index_heading">{LOCALES["en"]["index_heading"]}</h1>
   {corpus_notice}
   {learning_portal_link}
+{reading_notice}
 {_pipeline_summary_html(pipeline_summary)}
 <p><span data-i18n="source_counts">{LOCALES["en"]["source_counts"]}</span>: {escape(source_summary)}</p>
 <div class="toolbar"><label for="source-filter" data-i18n="filter_source">{LOCALES["en"]["filter_source"]}</label><select id="source-filter" onchange="filterSources()"><option value="" data-i18n="all">{LOCALES["en"]["all"]}</option>{options}</select></div>
   <table><thead><tr>{"".join(f'<th data-i18n="{key}">{LOCALES["en"][key]}</th>' for key in ("title", "citation_key", "source_categories", "origin", "zotero_collection", "local_locator", "file_id", "metadata", "pdf_parser", "parser_route", "candidate_state", "code_sources", "discovery_provider", "identity_status", "fulltext_decision", "postfetch_status", "citation_eligibility", "reading_order", "citation_role", "evidence_status", "context", "search_query", "query_id", "combination", "retention", "citation_weight", "relevance", "journal_authority"))}</tr></thead><tbody>{"".join(index_rows)}</tbody></table>
-{_quarantine_html(references_dir)}
+{_quarantine_html(references_dir, readable_work_ids=readable_work_ids)}
 <noscript>JavaScript is disabled; the default English view remains available.</noscript></body></html>
 """
         (temporary / "index.html").write_text(index_html, encoding="utf-8")
         output_files.insert(0, "references/literature_summaries/index.html")
-        if summary_dir.exists():
-            backup = summary_dir.with_name(f"{summary_dir.name}.previous")
-            if backup.exists():
-                shutil.rmtree(backup)
-            summary_dir.replace(backup)
-            try:
-                temporary.replace(summary_dir)
-            except Exception:
-                backup.replace(summary_dir)
-                raise
-            shutil.rmtree(backup)
-        else:
-            temporary.replace(summary_dir)
+        if summary_dir.is_symlink() or not summary_dir.resolve().is_relative_to(references_dir.resolve()):
+            raise ValueError("Unsafe literature summary directory")
+        targets = [(temporary / Path(name).name, summary_dir / Path(name).name) for name in output_files]
+        if any(target.is_symlink() for _, target in targets):
+            raise ValueError("Unsafe literature summary output path")
+        from .literature_transactions import _sha, register_literature_outputs
+
+        retired = _obsolete_generated_details(references_dir, output_files)
+        register_literature_outputs(references_dir.parent, (*output_files, *retired))
+        summary_dir.mkdir(exist_ok=True)
+        for source, target in targets:
+            atomic_write_bytes(target, source.read_bytes())
+        for relative, digest in retired.items():
+            target = summary_dir / Path(relative).name
+            if not target.is_symlink() and target.is_file() and _sha(target) == digest:
+                target.unlink()
         return output_files
-    except Exception:
-        if temporary.exists():
-            shutil.rmtree(temporary)
-        raise
+    finally:
+        # This temporary directory contains only this renderer's direct files.
+        # Never remove or swap the user's literature_summaries directory.
+        for path in temporary.iterdir():
+            if path.is_file() and not path.is_symlink():
+                path.unlink()
+        temporary.rmdir()

@@ -8,6 +8,7 @@ import pytest
 from draftpaper_cli.command_registry import COMMAND_SPECS
 from draftpaper_cli.execution_policy import command_allowed_via_mcp, redact_sensitive
 from draftpaper_cli.skill_sync import canonical_skill_hash, install_skill, skill_doctor
+from draftpaper_cli.state_kernel import atomic_write_text
 from draftpaper_cli.write_set_guard import BoundaryViolation, WriteSetGuard, resolve_confined_path, snapshot_tree
 
 
@@ -89,7 +90,8 @@ def test_resume_write_boundary_accepts_guidance_refresh_and_rejects_unrelated_wr
 
     report = guard.assess()
     assert report["status"] == "passed"
-    assert set(guidance_paths).issubset(report["actual_write_set"])
+    assert set(guidance_paths).issubset(report["external_namespace_changes"])
+    assert not set(guidance_paths).intersection(report["actual_write_set"])
 
     guard = WriteSetGuard(root, COMMAND_SPECS["resume"])
     unrelated = root / "private_notes" / "unexpected.txt"
@@ -163,7 +165,8 @@ def test_write_set_guard_preserves_dirty_baseline_and_detects_new_out_of_scope_w
 
     guard = WriteSetGuard(root, COMMAND_SPECS["inventory-data"])
     (root / "methods").mkdir()
-    (root / "methods" / "unexpected.py").write_text("pass", encoding="utf-8")
+    with guard.observe_managed_writes():
+        atomic_write_text(root / "methods" / "unexpected.py", "pass")
     report = guard.assess()
     assert report["status"] == "boundary_violation"
     assert "methods/unexpected.py" in report["violations"]
@@ -179,7 +182,8 @@ def test_write_set_guard_restores_modified_out_of_scope_file(tmp_path: Path) -> 
     protected = root / "notes.txt"
     protected.write_text("before", encoding="utf-8")
     guard = WriteSetGuard(root, COMMAND_SPECS["inventory-data"])
-    protected.write_text("after", encoding="utf-8")
+    with guard.observe_managed_writes():
+        atomic_write_text(protected, "after")
 
     report = guard.assess()
     rollback = guard.rollback_violations(report)
@@ -197,10 +201,11 @@ def test_write_set_guard_rolls_back_allowed_writes_when_one_write_violates_bound
     allowed.write_text("before", encoding="utf-8")
     guard = WriteSetGuard(root, COMMAND_SPECS["inventory-data"])
 
-    allowed.write_text("after", encoding="utf-8")
     forbidden = root / "methods" / "unexpected.py"
     forbidden.parent.mkdir()
-    forbidden.write_text("pass", encoding="utf-8")
+    with guard.observe_managed_writes():
+        atomic_write_text(allowed, "after")
+        atomic_write_text(forbidden, "pass")
 
     report = guard.assess()
     assert report["status"] == "boundary_violation"

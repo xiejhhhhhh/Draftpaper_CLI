@@ -20,7 +20,7 @@ PROVIDER_PROFILES: dict[str, dict[str, Any]] = {
         "roles": ["problem_gap", "data_provenance", "method", "evaluation_standard"],
     },
     "europe_pmc": {
-        "disciplines": ["medicine", "public_health", "life_science", "ecology", "bioinformatics"],
+        "disciplines": ["medicine", "public_health", "life_science", "ecology", "bioinformatics", "agriculture"],
         "priority": 20,
         "languages": ["en"],
         "roles": ["problem_gap", "data_provenance", "method", "baseline"],
@@ -31,6 +31,13 @@ PROVIDER_PROFILES: dict[str, dict[str, Any]] = {
         "languages": ["en"],
         "roles": ["method", "baseline", "evaluation_standard"],
     },
+    "datacite": {
+        "disciplines": ["general", "discipline_unknown"],
+        "wildcard": True,
+        "priority": 95,
+        "languages": ["en"],
+        "roles": ["method", "baseline", "evaluation_standard"],
+    },
     "nasa_ads": {
         "disciplines": ["astronomy", "astrophysics", "physics"],
         "priority": 0,
@@ -38,6 +45,14 @@ PROVIDER_PROFILES: dict[str, dict[str, Any]] = {
         "roles": ["problem_gap", "data_provenance", "method", "baseline"],
     },
 }
+
+
+def datacite_discovery_expression(contract: dict[str, Any]) -> str:
+    research = contract.get("research_provider_query")
+    if not isinstance(research, dict) or research.get("method") is not True or "en" not in (contract.get("languages") or []):
+        return ""
+    value = research.get("datacite_expression")
+    return value if isinstance(value, str) else ""
 
 
 def plan_provider_ids(contract: dict[str, Any], available: Iterable[str]) -> tuple[list[str], dict[str, str]]:
@@ -51,6 +66,9 @@ def plan_provider_ids(contract: dict[str, Any], available: Iterable[str]) -> tup
         provider_languages = set(profile.get("languages") or [])
         if not provider_disciplines:
             decisions[provider_id] = "unknown_provider_profile"
+            continue
+        if provider_id == "datacite" and not datacite_discovery_expression(contract):
+            decisions[provider_id] = "skipped_non_method_discovery"
             continue
         exact_match = bool(disciplines & provider_disciplines)
         wildcard = bool(profile.get("wildcard"))

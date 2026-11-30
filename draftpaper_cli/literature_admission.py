@@ -17,6 +17,9 @@ from typing import Any
 
 from .project_scaffold import _write_json, utc_now
 from .project_state import load_project
+from .literature_transactions import literature_write
+from .literature_pdf_abstract import local_abstract_pending
+from .literature_research_queries import METHOD, has_research_scope, method_citation_allowed, scoped_identity_verified
 
 ADMISSION_PACKET_PATH = "references/literature_admission_packet.json"
 ADMISSION_PACKET_MARKDOWN = "references/literature_admission_packet.zh-CN.md"
@@ -119,6 +122,12 @@ def _candidate_recommendation(item: Mapping[str, Any]) -> tuple[str, list[str]]:
     if gate in _REJECTED_STATES or state in _REJECTED_STATES:
         reasons.append("当前相关性或隔离门禁已拒绝，不能静默进入正式语料")
         return "exclude", reasons
+    if local_abstract_pending(item):
+        return "review_required", ["摘要待补材料；只有核验后的摘要或正文证据可支持当前准入"]
+    if item.get("research_evidence_scope") == METHOD:
+        return "review_required", ["仅作为方法背景候选，不得作为数据来源、结果对比或项目实证"]
+    if has_research_scope(item) and not scoped_identity_verified(item):
+        return "review_required", ["分组检索的文献需要完成身份和用途复核才能准入"]
     if bool(item.get("retained")) and eligibility not in {
         "not_eligible",
         "not_eligible_pending_review",
@@ -171,11 +180,16 @@ def _load_candidate_pool(references: Path) -> tuple[list[dict[str, Any]], dict[s
     return items, registry_by_key, usage_by_key
 
 
+@literature_write
 def build_literature_admission_packet(project: str | Path) -> dict[str, Any]:
     """Write a candidate admission packet without activating any item."""
 
     state = load_project(project)
     references = state.path / "references"
+    if not (references / "reference_usage_plan.json").is_file():
+        from .reference_usage import build_reference_usage_plan
+
+        build_reference_usage_plan(state.path)
     items, registry_by_key, usage_by_key = _load_candidate_pool(references)
     candidates: list[dict[str, Any]] = []
     seen_keys: set[str] = set()
@@ -191,12 +205,13 @@ def build_literature_admission_packet(project: str | Path) -> dict[str, Any]:
             {
                 "candidate_id": f"ref-{index:04d}",
                 "citation_key": key,
-                "canonical_work_id": _canonical_work_id(registry) or _canonical_work_id(item),
+                "canonical_work_id": _canonical_work_id(item) or _canonical_work_id(registry),
                 "title": str(item.get("title") or registry.get("title_original") or key).strip(),
                 "year": str(item.get("year") or registry.get("year") or ""),
                 "candidate_state": str(item.get("candidate_state") or "unknown"),
                 "gate_state": str(item.get("gate_state") or ""),
                 "citation_eligibility": str(item.get("citation_eligibility") or ""),
+                **({"research_evidence_scope": item["research_evidence_scope"]} if item.get("research_evidence_scope") else {}),
                 "reference_origin": str(item.get("reference_origin") or "external_search"),
                 "role_summary": _role_summary(usage),
                 "supported_roles": sorted(
@@ -218,6 +233,8 @@ def build_literature_admission_packet(project: str | Path) -> dict[str, Any]:
         "candidate_count": len(candidates),
         "candidates": candidates,
         "policy": {
+            "screening_decision_owner": "agent",
+            "human_screening_role": "correction_only",
             "requires_explicit_decision_for_every_candidate": True,
             "search_candidates_are_not_teaching_evidence": True,
             "excluded_or_deferred_items_are_not_written_to_active_snapshot": True,
@@ -234,6 +251,8 @@ def build_literature_admission_packet(project: str | Path) -> dict[str, Any]:
         "",
         f"- 候选数量：**{len(candidates)}**",
         f"- 准入包哈希：`{packet['packet_hash']}`",
+        "- AI 先完成每篇初筛判断、具体理由和限定用途；人工仅纠正有异议的条目，无需逐篇重复判断。",
+        "- 缺材料、身份冲突或依据变化由 Agent 补齐或复核；不能靠高评分替代证据，也不能将初筛意见写成人工确认。",
         "- 决定要求：每篇候选都必须明确 `accept`、`exclude` 或 `defer`。",
         "",
         "## 候选清单",
@@ -280,7 +299,7 @@ def _validate_decisions(
     rows = decisions.get("decisions")
     if not isinstance(rows, list):
         raise LiteratureAdmissionError("The decision file must contain a decisions list.")
-    candidate_rows = [row for row in packet.get("candidates") or () if isinstance(row, Mapping)]
+    candidate_rows = [dict(row) for row in packet.get("candidates") or () if isinstance(row, Mapping)]
     expected = {str(row.get("citation_key") or "") for row in candidate_rows}
     provided: dict[str, dict[str, Any]] = {}
     for row in rows:
@@ -305,6 +324,7 @@ def _validate_decisions(
     return candidate_rows, provided
 
 
+@literature_write
 def activate_literature_corpus(
     project: str | Path,
     *,
@@ -322,6 +342,8 @@ def activate_literature_corpus(
     expected_packet_hash = _packet_hash(packet)
     if str(packet.get("packet_hash") or "") != expected_packet_hash or packet_hash != expected_packet_hash:
         raise LiteratureAdmissionError("The supplied admission packet hash does not match the current packet.")
+    if packet.get("source_binding") != _source_binding(references):
+        raise LiteratureAdmissionError("Literature admission inputs changed after review; regenerate the packet.")
     decisions_path = Path(decision_file).expanduser().resolve()
     decisions = _read_json(decisions_path, {})
     if not isinstance(decisions, Mapping):
@@ -355,10 +377,29 @@ def activate_literature_corpus(
                 raise LiteratureAdmissionError(
                     f"Accepted candidate {key} is gate-rejected; set gate_override=true and explain the evidence-based override."
                 )
+            if has_research_scope(item) and not scoped_identity_verified(item):
+                raise LiteratureAdmissionError(f"Candidate {key} requires verified research-scope identity before admission.")
+            if local_abstract_pending(item):
+                from .literature_read_policy import readable_literature_items
+
+                if not item.get("document_parses"):
+                    raise LiteratureAdmissionError(f"Candidate {key} is awaiting verified abstract or document material.")
+                checked, = readable_literature_items(state.path, [dict(item, work_id=canonical_id)])
+                if not checked.get("document_parses") or not checked.get("evidence_passages"):
+                    raise LiteratureAdmissionError(f"Candidate {key} is awaiting verified abstract or document material.")
+            roles = row.get("roles") or _role_summary(usage)
+            if item.get("research_evidence_scope") == METHOD and (
+                item.get("postfetch_state") != "accepted_context_only"
+                or item.get("citation_eligibility") != "context_only"
+                or not method_citation_allowed(roles) or not method_citation_allowed(usage)
+            ):
+                raise LiteratureAdmissionError(
+                    f"Candidate {key} is method-only: verify its identity and admit it only as method background."
+                )
             enriched = dict(item)
             enriched["admission_state"] = "accepted"
             enriched["admission_reason"] = str(row["reason"]).strip()
-            enriched["admission_roles"] = row.get("roles") or _role_summary(usage)
+            enriched["admission_roles"] = roles
             enriched["admission_gate_override"] = bool(row.get("gate_override"))
             enriched["admission_canonical_work_id"] = canonical_id
             accepted.append(enriched)
@@ -402,6 +443,9 @@ def activate_literature_corpus(
         },
     }
     _write_json(references / Path(ACTIVE_LITERATURE_PATH).name, active)
+    active_literature_hash = _file_hash(references / Path(ACTIVE_LITERATURE_PATH).name)
+    if not active_literature_hash:
+        raise LiteratureAdmissionError("The published active literature document could not be hashed.")
     receipt = {
         "schema_version": ADMISSION_RECEIPT_SCHEMA,
         "status": "activated",
@@ -418,6 +462,7 @@ def activate_literature_corpus(
         "deferred_citation_keys": [str(item["citation_key"]) for item in deferred],
         "source_binding": packet.get("source_binding") or {},
         "active_literature": ACTIVE_LITERATURE_PATH,
+        "active_literature_hash": active_literature_hash,
     }
     receipt["receipt_hash"] = _hash_value(receipt)
     _write_json(references / Path(ADMISSION_RECEIPT_PATH).name, receipt)

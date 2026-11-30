@@ -7,11 +7,13 @@ import json
 import re
 from difflib import SequenceMatcher
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, TypedDict
+from urllib.parse import unquote, urlsplit
 
 from ._vendor.paper_fetch_skill.provenance import PAPER_FETCH_VERSION, UPSTREAM_COMMIT
 from .literature_fetch_policy import default_literature_fetch_policy, validate_literature_fetch_policy
-from .literature_identity import canonical_work_id
+from .literature_identity import ARXIV_DOI_PREFIX, ARXIV_TOKEN, canonical_work_id, normalize_openalex_work_id
+from .literature_research_queries import is_non_paper_observation, schedule_identity_candidates
 from .project_scaffold import _write_json, utc_now
 from .project_state import load_project
 
@@ -20,8 +22,17 @@ IDENTITY_SCHEMA = "dpl.paper_identity_resolution.v1"
 IDENTITY_JSONL = "references/paper_identity_resolutions.jsonl"
 IDENTITY_SUMMARY = "references/paper_identity_resolution_summary.json"
 UNRESOLVED_IDENTITIES = "references/unresolved_paper_identities.json"
+ARXIV_ALIAS_DEFERRED = "arxiv_work_alias_deferred"
+IDENTITY_CANDIDATE_LIMIT_EXCEEDED = "identity_candidate_limit_exceeded"
 
 IdentityResolver = Callable[[dict[str, Any]], dict[str, Any]]
+_ArxivAliasKey = tuple[str, str, tuple[str, ...], str, tuple[str, ...]]
+
+
+class _IdentityProofContext(TypedDict):
+    candidate_set_hash: str
+    query_contract_hash: str
+    policy_hash: str
 
 
 def _canonical_hash(payload: Any) -> str:
@@ -30,12 +41,16 @@ def _canonical_hash(payload: Any) -> str:
 
 
 def _identity_input(item: dict[str, Any]) -> dict[str, Any]:
+    identifiers = {key: str(item[key]) for key in ("pmid", "pmcid", "arxiv_id", "arxiv_version", "bibcode", "openalex_id") if item.get(key)}
+    document_version = str(item.get("document_version") or "").strip()
     return {
         "doi": _normalize_doi(item.get("doi")),
         "title": str(item.get("title") or ""),
         "authors": list(item.get("authors") or []),
         "year": str(item.get("year") or ""),
         "url": str(item.get("url") or ""),
+        **({"stable_identifiers": identifiers} if identifiers else {}),
+        **({"document_version": document_version} if document_version else {}),
     }
 
 
@@ -48,6 +63,123 @@ def _normalize_doi(value: Any) -> str:
 
 def _normalize_title(value: Any) -> str:
     return re.sub(r"[^a-z0-9\u3400-\u9fff]+", " ", str(value or "").casefold()).strip()
+
+
+def _candidate_key(item: dict[str, Any], input_hash: str) -> str:
+    return canonical_work_id(item) or "candidate:" + input_hash.removeprefix("sha256:")[:20]
+
+
+def _receipt_key(item: dict[str, Any]) -> tuple[str, str]:
+    digest = _canonical_hash(_identity_input(item))
+    return _candidate_key(item, digest), digest
+
+
+def _arxiv_alias_observation(item: dict[str, Any]) -> tuple[_ArxivAliasKey, str] | None:
+    if (item.get("source_type") != "online_search" or item.get("gate_state") != "accepted" or not item.get("abstract")
+            or item.get("provider_observation_conflict") or is_non_paper_observation(item)
+            or any(item.get(key) for key in (
+                "reference_origin", "retained", "user_confirmed", "document_version", "document_parses", "local_attachment_path",
+                "local_document_id", "local_file_id", "paper_fetch_markdown_path", "paper_fetch_resolved_metadata",
+            ))):
+        return None
+    doi = _normalize_doi(item.get("doi"))
+    native = str(item.get("arxiv_id") or "").strip().casefold()
+    candidate = canonical_work_id(item)
+    if doi.startswith(ARXIV_DOI_PREFIX) and candidate == f"doi:{doi}":
+        token, kind = doi.removeprefix(ARXIV_DOI_PREFIX), "doi"
+    elif not doi and native and candidate == f"arxiv_id:{native}" and (item.get("source_provider") or item.get("source")) == "arxiv":
+        token, kind = native, "native"
+    else:
+        return None
+    primary = re.fullmatch(ARXIV_TOKEN, token)
+    if primary is None:
+        return None
+    try:
+        url = urlsplit(str(item.get("url") or ""))
+        host = url.hostname
+    except ValueError:
+        return None
+    tokens = [native] if native and native != token else []
+    if host in {"arxiv.org", "www.arxiv.org", "export.arxiv.org"}:
+        route, _, url_token = unquote(url.path).casefold().strip("/").partition("/")
+        if url.scheme not in {"http", "https"} or route not in {"abs", "pdf", "html"} or url.username or url.password:
+            return None
+        tokens.append(url_token.removesuffix(".pdf") if route == "pdf" else url_token)
+    stem = primary["arxiv_id"]
+    versions = {primary["arxiv_version"]} if primary["arxiv_version"] else set()
+    for token in tokens:
+        observed = re.fullmatch(ARXIV_TOKEN, token)
+        if observed is None or observed["arxiv_id"] != stem:
+            return None
+        if observed["arxiv_version"]:
+            versions.add(observed["arxiv_version"])
+    explicit_version = str(item.get("arxiv_version") or "").strip().casefold()
+    if explicit_version:
+        versions.add(explicit_version)
+    if len(versions) > 1 or any(not re.fullmatch(r"v[1-9][0-9]*", version) for version in versions) or (kind == "doi" and versions):
+        return None
+
+    title = _normalize_title(item.get("title"))
+    authors = [_normalize_title(author) for author in item.get("authors") or []]
+    year = str(item.get("year") or "").strip()
+    if not title or not authors or not all(authors) or not re.fullmatch(r"[0-9]{4}", year):
+        return None
+    # Native IDs agree exactly; ordered surnames allow a provider's abbreviated given names.
+    names = tuple(author.split()[-1] for author in authors)
+    scope = (
+        str(item.get("search_context") or ""), str(item.get("search_query_id") or ""),
+        str(item.get("research_evidence_scope") or ""),
+        *sorted(str(query_id) for query_id in item.get("research_query_ids") or []),
+    )
+    return (stem, title, names, year, scope), kind
+
+
+def _plan_arxiv_aliases(
+    items: list[dict[str, Any]], cached_keys: set[tuple[str, str]],
+) -> tuple[list[dict[str, Any]], dict[int, tuple[int, str]]]:
+    groups: dict[_ArxivAliasKey, dict[str, list[int]]] = {}
+    for index, item in enumerate(items):
+        if (observation := _arxiv_alias_observation(item)) is not None:
+            key, kind = observation
+            groups.setdefault(key, {"native": [], "doi": []})[kind].append(index)
+    plan: dict[int, tuple[int, str]] = {}
+    scheduled = list(items)
+    for (stem, *_), sides in groups.items():
+        if len(sides["native"]) != 1 or len(sides["doi"]) != 1:
+            continue
+        native, alias = sides["native"][0], sides["doi"][0]
+        if _receipt_key(items[native]) in cached_keys or _receipt_key(items[alias]) in cached_keys:
+            continue
+        # Keep the existing turn for the work, using its native record for the check.
+        if alias < native:
+            scheduled[alias], scheduled[native] = scheduled[native], scheduled[alias]
+            native, alias = alias, native
+        plan[alias] = native, stem
+    return scheduled, plan
+
+
+def _schedule_identity_checks(
+    items: list[dict[str, Any]],
+    contract: dict[str, Any],
+    cached_keys: set[tuple[str, str]],
+    *,
+    use_arxiv_aliases: bool,
+) -> tuple[list[dict[str, Any]], dict[int, tuple[int, str]]]:
+    ordered = schedule_identity_candidates(items, contract)
+    if not use_arxiv_aliases:
+        return ordered, {}
+    ordered, aliases = _plan_arxiv_aliases(ordered, cached_keys)
+    if not aliases or not contract.get("research_queries"):
+        return ordered, aliases
+
+    # Give the group turn to another work, not to a second observation of the representative.
+    checks = schedule_identity_candidates([item for index, item in enumerate(ordered) if index not in aliases], contract)
+    positions = {id(item): index for index, item in enumerate(checks)}
+    deferred: dict[int, tuple[int, str]] = {}
+    for index, (representative, stem) in sorted(aliases.items()):
+        deferred[len(checks)] = positions[id(ordered[representative])], stem
+        checks.append(ordered[index])
+    return checks, deferred
 
 
 def _title_similarity(left: Any, right: Any) -> float | None:
@@ -104,6 +236,8 @@ def _direct_resolution(item: dict[str, Any]) -> dict[str, Any] | None:
         }
     for field in ("pmid", "pmcid", "arxiv_id", "bibcode", "openalex_id"):
         value = str(item.get(field) or "").strip()
+        if field == "openalex_id":
+            value = normalize_openalex_work_id(item.get(field))
         if value:
             return {
                 field: value,
@@ -188,6 +322,16 @@ def _resolution_status(item: dict[str, Any], resolved: dict[str, Any]) -> tuple[
         return "ambiguous", checks, ["multiple_resolution_candidates"]
     if doi_match is False:
         reasons.append("doi_mismatch")
+    work_id = canonical_work_id(item)
+    if work_id.startswith("openalex_id:"):
+        expected = normalize_openalex_work_id(work_id.removeprefix("openalex_id:"))
+        reported = normalize_openalex_work_id(item.get("openalex_id"))
+        upstream_native_id = resolved.get("openalex_id")
+        native_match = bool(expected and expected == reported
+                            and (not upstream_native_id or expected == normalize_openalex_work_id(upstream_native_id)))
+        checks["openalex_work_id_match"] = native_match
+        if not native_match:
+            reasons.append("openalex_work_id_mismatch")
     if title_similarity is not None and title_similarity < 0.72:
         reasons.append("title_mismatch")
     if author_overlap is not None and author_overlap == 0:
@@ -203,6 +347,35 @@ def _resolution_status(item: dict[str, Any], resolved: dict[str, Any]) -> tuple[
     return "unresolved", checks, ["insufficient_identity_evidence"]
 
 
+def _identity_receipt_base(item: dict[str, Any], proof_context: _IdentityProofContext) -> dict[str, Any]:
+    input_payload = _identity_input(item)
+    input_hash = _canonical_hash(input_payload)
+    return {
+        "schema_version": IDENTITY_SCHEMA,
+        "candidate_id": _candidate_key(item, input_hash),
+        "input": input_payload,
+        "input_hash": input_hash,
+        **proof_context,
+        "runtime_source": "vendored_paper_fetch_adapter",
+        "runtime_version": PAPER_FETCH_VERSION,
+        "runtime_upstream_commit": UPSTREAM_COMMIT,
+    }
+
+
+def _deferred_identity_receipt(
+    item: dict[str, Any], proof_context: _IdentityProofContext, reason: str,
+) -> dict[str, Any]:
+    return {
+        **_identity_receipt_base(item, proof_context),
+        "resolved": {},
+        "status": "unresolved",
+        "reason_codes": [reason],
+        "checks": {},
+        "cache_hit": False,
+        "generated_at": utc_now(),
+    }
+
+
 def resolve_candidate_identity(
     item: dict[str, Any],
     *,
@@ -212,8 +385,11 @@ def resolve_candidate_identity(
     query_contract_hash: str = "",
     policy_hash: str = "",
 ) -> dict[str, Any]:
-    input_payload = _identity_input(item)
-    candidate_id = canonical_work_id(item) or "candidate:" + _canonical_hash(input_payload).removeprefix("sha256:")[:20]
+    receipt = _identity_receipt_base(item, {
+        "candidate_set_hash": candidate_set_hash,
+        "query_contract_hash": query_contract_hash,
+        "policy_hash": policy_hash,
+    })
     try:
         resolved = resolver(dict(item)) if resolver else _direct_resolution(item)
         if resolved is None and allow_network and item.get("title"):
@@ -240,20 +416,11 @@ def resolve_candidate_identity(
         "candidates": list(resolved.get("candidates") or []),
     }
     return {
-        "schema_version": IDENTITY_SCHEMA,
-        "candidate_id": candidate_id,
-        "input": input_payload,
+        **receipt,
         "resolved": resolved_payload,
         "status": status,
         "reason_codes": reasons,
         "checks": checks,
-        "input_hash": _canonical_hash(input_payload),
-        "candidate_set_hash": candidate_set_hash,
-        "query_contract_hash": query_contract_hash,
-        "policy_hash": policy_hash,
-        "runtime_source": "vendored_paper_fetch_adapter",
-        "runtime_version": PAPER_FETCH_VERSION,
-        "runtime_upstream_commit": UPSTREAM_COMMIT,
         "generated_at": utc_now(),
     }
 
@@ -298,10 +465,9 @@ def resolve_literature_identities(
     state = load_project(project)
     policy = validate_literature_fetch_policy(fetch_policy or default_literature_fetch_policy())
     contract = dict(query_contract or {})
-    candidate_set_hash = _canonical_hash(items)
     query_contract_hash = _canonical_hash(contract)
     maximum = int(policy.get("max_identity_candidates") or 0)
-    cached_receipts: dict[str, dict[str, Any]] = {}
+    cached_receipts: dict[tuple[str, str], dict[str, Any]] = {}
     cache_path = state.path / IDENTITY_JSONL
     if cache_path.is_file():
         for line in cache_path.read_text(encoding="utf-8-sig").splitlines():
@@ -312,16 +478,27 @@ def resolve_literature_identities(
             if not isinstance(cached, dict):
                 continue
             input_hash = str(cached.get("input_hash") or "")
+            candidate_id = str(cached.get("candidate_id") or "")
             stable = cached.get("status") in {"resolved_exact", "resolved_probable", "ambiguous", "mismatch"}
             same_runtime = str(cached.get("runtime_upstream_commit") or "") == UPSTREAM_COMMIT
-            if input_hash and stable and same_runtime:
-                cached_receipts[input_hash] = cached
+            if candidate_id and input_hash and stable and same_runtime:
+                cached_receipts[candidate_id, input_hash] = cached
+    items, aliases = _schedule_identity_checks(
+        items, contract, set(cached_receipts), use_arxiv_aliases=resolver is None,
+    )
+    candidate_set_hash = _canonical_hash(items)
+    proof_context: _IdentityProofContext = {
+        "candidate_set_hash": candidate_set_hash,
+        "query_contract_hash": query_contract_hash,
+        "policy_hash": str(policy.get("policy_hash") or ""),
+    }
     receipts: list[dict[str, Any]] = []
     enriched: list[dict[str, Any]] = []
+    new_candidates = 0
     for index, raw in enumerate(items):
         item = dict(raw)
-        input_hash = _canonical_hash(_identity_input(item))
-        cached = cached_receipts.get(input_hash)
+        cached = cached_receipts.get(_receipt_key(item))
+        alias = aliases.get(index)
         if cached:
             receipt = {
                 **cached,
@@ -330,27 +507,23 @@ def resolve_literature_identities(
                 "policy_hash": policy.get("policy_hash"),
                 "cache_hit": True,
             }
-        elif index >= maximum:
-            receipt = resolve_candidate_identity(
-                item,
-                candidate_set_hash=candidate_set_hash,
-                query_contract_hash=query_contract_hash,
-                policy_hash=str(policy.get("policy_hash") or ""),
-            )
-            receipt = {**receipt, "status": "unresolved", "reason_codes": ["identity_candidate_limit_exceeded"]}
-            receipt["cache_hit"] = False
+        elif alias is not None and receipts[alias[0]]["status"] == "resolved_exact":
+            receipt = _deferred_identity_receipt(item, proof_context, ARXIV_ALIAS_DEFERRED)
+            receipt["arxiv_work_alias"] = {
+                "arxiv_id": alias[1],
+                "representative_candidate_id": receipts[alias[0]]["candidate_id"],
+            }
+        elif new_candidates >= maximum:
+            receipt = _deferred_identity_receipt(item, proof_context, IDENTITY_CANDIDATE_LIMIT_EXCEEDED)
         else:
+            new_candidates += 1
             receipt = resolve_candidate_identity(
-                item,
-                resolver=resolver,
-                allow_network=allow_network,
-                candidate_set_hash=candidate_set_hash,
-                query_contract_hash=query_contract_hash,
-                policy_hash=str(policy.get("policy_hash") or ""),
+                item, resolver=resolver, allow_network=allow_network, **proof_context,
             )
             receipt["cache_hit"] = False
         receipts.append(receipt)
-        resolved = receipt.get("resolved") if isinstance(receipt.get("resolved"), dict) else {}
+        resolved_value = receipt.get("resolved")
+        resolved = resolved_value if isinstance(resolved_value, dict) else {}
         if not item.get("doi") and receipt["status"] in {"resolved_exact", "resolved_probable"} and resolved.get("doi"):
             item["doi"] = resolved["doi"]
         item["identity_resolution_status"] = receipt["status"]
@@ -368,6 +541,7 @@ def resolve_literature_identities(
     for receipt in receipts:
         status = str(receipt.get("status") or "unresolved")
         status_counts[status] = status_counts.get(status, 0) + 1
+    alias_count = sum(ARXIV_ALIAS_DEFERRED in (receipt.get("reason_codes") or []) for receipt in receipts)
     summary = {
         "schema_version": "dpl.paper_identity_resolution_summary.v1",
         "status": "completed" if receipts else "empty",
@@ -382,6 +556,11 @@ def resolve_literature_identities(
         "runtime_upstream_commit": UPSTREAM_COMMIT,
         "generated_at": utc_now(),
         "receipts": IDENTITY_JSONL,
+        "identity_budget": {"maximum_new_candidates": maximum, "new_candidates": new_candidates,
+                            "cache_hits": sum(bool(receipt.get("cache_hit")) for receipt in receipts)},
+        **({"arxiv_alias_deferred_count": alias_count} if alias_count else {}),
+        **({"identity_scheduling": "screened_first_round_robin_research_groups_and_queries",
+            "max_identity_candidates": maximum} if contract.get("research_queries") else {}),
     }
     _write_json(state.path / IDENTITY_SUMMARY, summary)
     unresolved = [receipt for receipt in receipts if receipt.get("status") not in {"resolved_exact", "resolved_probable"}]

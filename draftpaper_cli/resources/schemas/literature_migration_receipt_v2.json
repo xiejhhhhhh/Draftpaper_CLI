@@ -1,0 +1,16 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "dpl.literature_migration_receipt.v2",
+  "title": "Scoped migration receipt; legacy whole-tree restore is forbidden",
+  "type": "object",
+  "required": ["schema_version", "status", "packet_hash"],
+  "properties": {
+    "schema_version": {"const": "dpl.literature_migration_receipt.v2"},
+    "status": {"enum": ["applied", "rolled_back"]},
+    "packet_hash": {"type": "string", "pattern": "^sha256:[a-f0-9]{64}$"},
+    "rollback_archive": {"type": "string", "pattern": "^\\.draftpaper/literature_migration_backups/[a-f0-9]{16}-[a-f0-9]{32}$"},
+    "archive_sha256": {"type": "string", "pattern": "^sha256:[a-f0-9]{64}$"}
+  },
+  "allOf": [{"if": {"properties": {"status": {"const": "applied"}}}, "then": {"required": ["rollback_archive", "archive_sha256", "snapshot_hash"]}}],
+  "additionalProperties": true
+}

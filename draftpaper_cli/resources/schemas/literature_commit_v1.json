@@ -1,0 +1,15 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "dpl.literature_commit.v1",
+  "title": "Last-written complete literature projection marker",
+  "type": "object",
+  "required": ["schema_version", "commit_id", "status", "outcome", "artifacts"],
+  "properties": {
+    "schema_version": {"const": "dpl.literature_commit.v1"},
+    "commit_id": {"type": "string", "pattern": "^[a-f0-9]{32}$"},
+    "status": {"const": "complete"},
+    "outcome": {"enum": ["committed", "rolled_back"]},
+    "artifacts": {"type": "array", "items": {"type": "object", "required": ["path", "sha256"], "properties": {"path": {"type": "string", "minLength": 1}, "sha256": {"type": "string", "pattern": "^sha256:[a-f0-9]{64}$"}}, "additionalProperties": false}}
+  },
+  "additionalProperties": false
+}

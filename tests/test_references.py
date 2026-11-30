@@ -640,7 +640,7 @@ class ReferencesTests(unittest.TestCase):
 
         calls = []
 
-        def fake_search(query: str, limit: int = 30) -> list[dict[str, object]]:
+        def fake_search(query: str, limit: int = 30, **_kwargs) -> list[dict[str, object]]:
             calls.append((query, limit))
             return [
                 {
@@ -663,16 +663,20 @@ class ReferencesTests(unittest.TestCase):
             )
             (project.path / "methods" / "method_plan.md").write_text("1D CNN / ResNet\nTransformer\nTemporal Convolutional Network", encoding="utf-8")
 
-            with patch("draftpaper_cli.literature_search.search_free_literature", side_effect=fake_search):
+            with (
+                patch("draftpaper_cli.literature_search.search_free_literature", side_effect=fake_search),
+                patch.dict("os.environ", {"DRAFTPAPER_DISABLE_SPECIALIZED_PROVIDERS": "1", "DRAFTPAPER_DISABLE_IDENTITY_NETWORK": "1"}),
+            ):
                 search_literature_for_project(project.path, query="X-ray transient classification", limit=30)
 
-            self.assertGreaterEqual(len(calls), 7)
+            self.assertEqual(len(calls), len({query.casefold() for query, _ in calls}))
+            self.assertTrue(any("APJS" in query for query, _ in calls))
             data_method_limits = [limit for query, limit in calls if "dataset" in query.lower() or "1D CNN" in query or "Transformer" in query or "Temporal Convolutional Network" in query]
             self.assertTrue(data_method_limits)
             self.assertTrue(all(limit <= 2 for limit in data_method_limits))
             search_queries = json.loads((project.path / "references" / "search_queries.json").read_text(encoding="utf-8"))
-            self.assertIn("query_plan", search_queries)
-            self.assertGreaterEqual(len(search_queries["query_plan"]), 10)
+            self.assertEqual({entry["context"] for entry in search_queries["query_plan"]},
+                             {"introduction", "target_journal_anchor", "data", "methods"})
 
     def test_canonical_method_query_rejects_related_but_wrong_titles(self) -> None:
         from draftpaper_cli.literature_search import _canonical_candidates

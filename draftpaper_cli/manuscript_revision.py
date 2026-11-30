@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import csv
 import difflib
 import hashlib
 import json
@@ -18,11 +17,12 @@ from .bibliography import build_reference_registry
 from .change_impact import affected_stages_for_class, change_class_spec, normalize_change_class
 from .completion_change_classifier import CompletionClassification, classify_completion_change
 from .evidence_snapshot import EvidenceSnapshotMismatch, validate_promoted_snapshot_for_writing
+from .literature_identity import canonical_work_id, identity_aliases
+from .literature_transactions import literature_write, register_literature_outputs, verify_literature_commit
 from .passport import utc_now
 from .project_state import load_project, mark_stages_stale, update_stage_status
-from .references import citation_evidence_rows, write_literature_html_summaries
 from .section_contracts import validate_section_writing
-from .state_kernel import append_jsonl_locked
+from .state_kernel import append_jsonl_locked, atomic_write_json, atomic_write_text
 from .write_set_guard import BoundaryViolation, resolve_confined_path
 
 
@@ -849,105 +849,197 @@ def set_manuscript_metadata(project: str | Path, input_path: str | Path) -> dict
     }
 
 
+def _custom_reference_record(payload: dict[str, Any]) -> dict[str, Any]:
+    from .references import extract_year
+
+    required = ("citation_key", "title", "authors", "year", "evidence_notes")
+    missing = [field for field in required if payload.get(field) in (None, "", [])]
+    if missing:
+        raise ManuscriptRevisionError("Custom reference is missing: " + ", ".join(missing))
+    key = payload["citation_key"]
+    if not isinstance(key, str) or not re.fullmatch(r"[^\s{}(),\\@%=#\x00-\x1f]+", key):
+        raise ManuscriptRevisionError("Invalid custom reference citation key")
+    title, authors, note = (payload[key] for key in ("title", "authors", "evidence_notes"))
+    year = extract_year(payload["year"])
+    if (not isinstance(title, str) or not title.strip() or not isinstance(note, str) or not note.strip()
+            or not isinstance(authors, list) or not all(isinstance(author, str) and author.strip() for author in authors)
+            or year == "n.d."):
+        raise ManuscriptRevisionError("Custom reference requires a title, authors, publication year and evidence notes")
+    contexts = payload.get("search_contexts") or payload.get("intended_sections") or ["introduction", "discussion"]
+    if not isinstance(contexts, list) or not all(isinstance(value, str) and value.strip() for value in contexts):
+        raise ManuscriptRevisionError("Custom reference sections must be a list of nonempty names")
+    doi = str(payload.get("doi") or "").strip()
+    entry_type = str(payload.get("entry_type") or ("article" if payload.get("journal") else "misc")).strip().lower()
+    if not re.fullmatch(r"[a-z]+", entry_type):
+        raise ManuscriptRevisionError("Invalid custom reference BibTeX entry type")
+    if type(payload.get("evidence_only", False)) is not bool:
+        raise ManuscriptRevisionError("evidence_only must be a boolean")
+    return {
+        "bibtex_key": key, "title": title.strip(), "authors": [author.strip() for author in authors], "year": year,
+        "publication": str(payload.get("journal") or "").strip(), "doi": doi,
+        "url": str(payload.get("url") or (f"https://doi.org/{doi}" if doi else "")).strip(),
+        "abstract": str(payload.get("abstract") or "").strip(), "evidence_notes": note.strip(),
+        "bibtex_entry_type": entry_type, "search_contexts": list(dict.fromkeys(value.strip().lower() for value in contexts)),
+        "source": "user_curated", "source_type": "manual", "reference_origin": "manual", "retained": True,
+        "selection_policy": "user_curated_preserve", "volume": payload.get("volume"),
+        "issue": payload.get("issue"), "pages_or_article_number": payload.get("pages_or_article_number") or payload.get("pages"),
+        "publisher": payload.get("publisher"), "booktitle": payload.get("booktitle"),
+        "eprint": payload.get("eprint"), "archive_prefix": payload.get("archive_prefix"),
+        "primary_class": payload.get("primary_class"),
+        **({"arxiv_id": str(payload["eprint"]).strip()} if payload.get("eprint")
+           and str(payload.get("archive_prefix") or "").casefold() == "arxiv" else {}),
+    }
+
+
+def _same_custom_reference(current: dict[str, Any], supplied: dict[str, Any]) -> bool:
+    left = dict(alias.split(":", 1) for alias in identity_aliases(current))
+    right = dict(alias.split(":", 1) for alias in identity_aliases(supplied))
+    overlap = left.keys() & right.keys()
+    if any(left[key] != right[key] for key in overlap):
+        return False
+    if overlap:
+        return True
+    fields = ("title", "authors", "year")
+    return canonical_work_id({key: current.get(key) for key in fields}) == canonical_work_id(
+        {key: supplied.get(key) for key in fields}
+    )
+
+
+def _legacy_bib_record(entry: dict[str, Any]) -> dict[str, Any]:
+    from .bibliography import _plain_title
+    from .references import extract_year
+
+    return {
+        "bibtex_key": str(entry["ID"]), "title": _plain_title(entry.get("title")),
+        "authors": re.split(r"\s+and\s+", str(entry.get("author") or ""), flags=re.I),
+        "year": extract_year(entry.get("year")), "publication": str(entry.get("journal") or ""),
+        "doi": str(entry.get("doi") or ""), "url": str(entry.get("url") or ""),
+        "bibtex_entry_type": str(entry.get("ENTRYTYPE") or "misc"), "source": "user_curated",
+        "source_type": "manual", "reference_origin": "manual", "retained": True,
+    }
+
+
+@literature_write
 def add_custom_reference(project: str | Path, input_path: str | Path) -> dict[str, Any]:
+    from .bibliography import _bib_entries
+    from .literature_repository import replace_literature_records
+    from .references import (
+        _load_existing_literature_items,
+        _write_citation_evidence,
+        citation_evidence_rows,
+        generate_bibtex,
+        normalize_reference_items,
+        write_literature_html_summaries,
+    )
+
     state = load_project(project)
+    verify_literature_commit(state.path)
     source = Path(input_path).expanduser().resolve()
-    raw_payload = json.loads(source.read_text(encoding="utf-8-sig"))
+    limit = 1024 * 1024
+    with source.open("rb") as handle:
+        raw = handle.read(limit + 1)
+    if len(raw) > limit:
+        raise ManuscriptRevisionError("Custom reference input exceeds 1 MiB")
+    raw_payload = json.loads(raw.decode("utf-8-sig"))
     payloads = raw_payload if isinstance(raw_payload, list) else [raw_payload]
     if not payloads or not all(isinstance(payload, dict) for payload in payloads):
         raise ManuscriptRevisionError("Custom reference input must be a JSON object or a non-empty list of objects.")
-    bib_path = state.path / "references" / "library.bib"
+    references = state.path / "references"
+    bib_path = references / "library.bib"
     bib = bib_path.read_text(encoding="utf-8-sig") if bib_path.is_file() else ""
-    items_path = state.path / "references" / "literature_items.json"
-    items = json.loads(items_path.read_text(encoding="utf-8-sig")) if items_path.is_file() else []
-    if not isinstance(items, list):
-        items = []
-    item_index = {str(item.get("bibtex_key") or item.get("citation_key") or ""): index for index, item in enumerate(items) if isinstance(item, dict)}
+    items = _load_existing_literature_items(references)
+    entries = _bib_entries(bib_path)
+    bib_rows = {str(entry.get("ID") or "").casefold(): entry for entry in entries}
+    if "" in bib_rows or len(bib_rows) != len(entries):
+        raise ManuscriptRevisionError("The existing bibliography contains ambiguous citation keys; repair it first")
+    item_index: dict[str, dict[str, Any]] = {}
+    for item in items:
+        key = str(item.get("bibtex_key") or item.get("citation_key") or "").casefold()
+        if key:
+            if key in item_index:
+                raise ManuscriptRevisionError("The existing literature records contain ambiguous citation keys")
+            item_index[key] = item
+    legacy_bib = bool(bib.strip()) and not any((references / name).exists() or (references / name).is_symlink() for name in (
+        "literature_work_registry.json", "literature_snapshot.json", "review/model.json", "review/reading_batch.json",
+    ))
+    if not legacy_bib and bib_rows.keys() != item_index.keys():
+        raise ManuscriptRevisionError("The bibliography and Core records differ; reconcile them before adding a reference")
     citation_keys: list[str] = []
-    new_bibtex_keys: list[str] = []
     evidence_only_keys: list[str] = []
+    new_records: list[dict[str, Any]] = []
+    seen: set[str] = set()
     for payload in payloads:
-        required = ["citation_key", "title", "authors", "year", "evidence_notes"]
-        missing = [field for field in required if payload.get(field) in (None, "", [])]
-        if missing:
-            raise ManuscriptRevisionError("Custom reference is missing: " + ", ".join(missing))
-        key = str(payload["citation_key"])
+        supplied = _custom_reference_record(payload)
+        key = supplied["bibtex_key"]
+        lookup = key.casefold()
+        if lookup in seen:
+            raise ManuscriptRevisionError(f"Custom reference input repeats citation key: {key}")
+        seen.add(lookup)
         citation_keys.append(key)
-        exists = bool(re.search(rf"@[A-Za-z]+\{{\s*{re.escape(key)}\s*,", bib))
-        evidence_only = bool(payload.get("evidence_only"))
-        if exists and not evidence_only:
-            raise ManuscriptRevisionError(f"Citation key already exists: {key}")
-        doi = str(payload.get("doi") or "")
-        url = str(payload.get("url") or (f"https://doi.org/{doi}" if doi else ""))
-        if not exists:
-            entry_type = str(payload.get("entry_type") or ("article" if payload.get("journal") else "misc"))
-            fields = {
-                "author": " and ".join(str(item) for item in payload["authors"]),
-                "title": payload["title"],
-                "year": payload["year"],
-                "journal": payload.get("journal"),
-                "volume": payload.get("volume"),
-                "number": payload.get("issue"),
-                "pages": payload.get("pages_or_article_number"),
-                "doi": doi,
-                "url": url,
-                "eprint": payload.get("eprint"),
-                "archivePrefix": payload.get("archive_prefix"),
-                "primaryClass": payload.get("primary_class"),
-            }
-            rendered = f"@{entry_type}{{{key},\n" + ",\n".join(f"  {name} = {{{value}}}" for name, value in fields.items() if value not in (None, "")) + "\n}\n"
-            bib = bib.rstrip() + "\n\n" + rendered
-            new_bibtex_keys.append(key)
-        else:
+        current = item_index.get(lookup)
+        legacy_entry = bib_rows.get(lookup)
+        if payload.get("evidence_only"):
+            if current is None and legacy_entry is not None:
+                current = _legacy_bib_record(legacy_entry)
+                items.append(current)
+                item_index[lookup] = current
+            if current is None:
+                raise ManuscriptRevisionError(f"evidence_only requires an existing citation key: {key}")
+            if current.get("bibtex_key", current.get("citation_key")) != key or not _same_custom_reference(current, supplied):
+                raise ManuscriptRevisionError(f"Custom reference identity conflicts with the existing citation key: {key}")
+            note = supplied["evidence_notes"]
+            previous = current.get("evidence_notes") or ""
+            if not isinstance(previous, str):
+                raise ManuscriptRevisionError(f"Existing evidence notes for {key} are not text; repair them before appending")
+            if f"\n\n{note}\n\n" not in f"\n\n{previous.strip()}\n\n":
+                current["evidence_notes"] = "\n\n".join(filter(None, (previous, note)))
+            current["search_contexts"] = list(dict.fromkeys([
+                *(current.get("search_contexts") or [current.get("search_context") or "idea"]),
+                *supplied["search_contexts"],
+            ]))
             evidence_only_keys.append(key)
-        item = {
-            "bibtex_key": key,
-            "title": payload["title"],
-            "authors": payload["authors"],
-            "year": str(payload["year"]),
-            "publication": payload.get("journal") or "",
-            "doi": doi,
-            "url": url,
-            "abstract": payload.get("abstract") or "",
-            "evidence_notes": payload["evidence_notes"],
-            "source": "user_curated",
-            "search_contexts": payload.get("search_contexts") or ["introduction", "discussion"],
-            "user_confirmed": True,
-            "evidence_only": evidence_only,
-        }
-        if key in item_index:
-            items[item_index[key]] = item
-        else:
-            item_index[key] = len(items)
-            items.append(item)
-    if new_bibtex_keys:
-        bib_path.parent.mkdir(parents=True, exist_ok=True)
-        bib_path.write_text(bib, encoding="utf-8")
-    items_path.write_text(json.dumps(items, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    rows = citation_evidence_rows(items)
-    with (state.path / "references" / "citation_evidence.csv").open("w", encoding="utf-8", newline="") as handle:
-        fieldnames = ["citation_key", "section", "claim", "evidence_summary", "source", "doi", "url", "citation_role", "data_citation_requirement"]
-        writer = csv.DictWriter(handle, fieldnames=fieldnames)
-        writer.writeheader()
-        writer.writerows(rows)
-    write_literature_html_summaries(state.path / "references", items)
-    build_reference_registry(state.path)
-    if new_bibtex_keys:
+            continue
+        if current is not None or legacy_entry is not None:
+            raise ManuscriptRevisionError(f"Citation key already exists: {key}")
+        if any(_same_custom_reference(item, supplied) for item in items) or any(
+            _same_custom_reference(_legacy_bib_record(entry), supplied)
+            for entry_key, entry in bib_rows.items() if entry_key not in item_index
+        ):
+            raise ManuscriptRevisionError(f"This work already has a citation key; cannot add another: {key}")
+        item_index[lookup] = supplied
+        items.append(supplied)
+        new_records.append(supplied)
+    marker = "citation_audit/stale_marker.json"
+    register_literature_outputs(state.path, (marker,))
+    if legacy_bib:
+        # Preserve an as-yet-unmigrated author's BibTeX, including declarations and unprojected entries.
+        if new_records:
+            atomic_write_text(bib_path, bib.rstrip() + "\n\n" + generate_bibtex(new_records))
+        atomic_write_json(references / "literature_items.json", items)
+        _write_citation_evidence(references / "citation_evidence.csv", citation_evidence_rows(normalize_reference_items(items)))
+        write_literature_html_summaries(references, items)
+        build_reference_registry(state.path)
+        projection = {}
+    else:
+        projection = replace_literature_records(state.path, items)
+    if new_records:
         update_stage_status(state.path, "references", "draft")
     stale = mark_stages_stale(
         state.path,
         [stage for stage in ("citation_audit", "latex", "quality_checks") if stage in state.metadata.get("stages", {})],
     )
-    _write_json(state.path / "citation_audit" / "stale_marker.json", {
+    atomic_write_json(state.path / marker, {
         "reason": "custom reference evidence added",
         "citation_keys": citation_keys,
         "evidence_only_keys": evidence_only_keys,
     })
     return {
-        "status": "added" if new_bibtex_keys else "evidence_registered",
+        "status": "added" if new_records else "evidence_registered",
         "citation_key": citation_keys[0] if len(citation_keys) == 1 else None,
         "citation_keys": citation_keys,
         "reference_registry": "references/reference_registry.json",
+        "library_update": "legacy_bibtex" if legacy_bib else "canonical",
+        **{key: projection[key] for key in ("review_publication", "review_index", "detail_index") if key in projection},
         "stale_scope": stale,
         "next_command": "preview-manuscript-revision",
     }

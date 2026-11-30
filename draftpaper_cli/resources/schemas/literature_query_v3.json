@@ -9,6 +9,16 @@
     "discipline_hypotheses": {"type": "array", "items": {"type": "string"}},
     "entity_anchors": {"type": "array", "items": {"type": "string"}},
     "entity_anchor_groups": {"type": "array", "items": {"type": "array", "items": {"type": "string"}}},
+    "default_topic_focus": {
+      "type": "object",
+      "required": ["subject", "task", "method_groups"],
+      "properties": {
+        "subject": {"type": "array", "minItems": 1, "maxItems": 2, "items": {"type": "string", "minLength": 1}},
+        "task": {"type": "array", "minItems": 2, "items": {"type": "string", "minLength": 1}},
+        "method_groups": {"type": "array", "items": {"type": "array", "minItems": 2, "items": {"type": "string", "minLength": 1}}}
+      },
+      "additionalProperties": false
+    },
     "discipline_anchors": {"type": "array", "items": {"type": "string"}},
     "method_anchors": {"type": "array", "items": {"type": "string"}},
     "generic_terms": {"type": "array", "items": {"type": "string"}},

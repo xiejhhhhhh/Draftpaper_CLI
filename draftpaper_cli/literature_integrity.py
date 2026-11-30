@@ -90,6 +90,9 @@ def _snapshot_markers(path: Path) -> set[str]:
         for value in values:
             if isinstance(value, dict):
                 marker = str(value.get("snapshot_hash") or "").strip()
+                if value.get("schema_version") == "dpl.literature_review_model.v1":
+                    binding = value.get("input_binding")
+                    marker = str(binding.get("snapshot_hash") or "").strip() if isinstance(binding, dict) else ""
                 if marker:
                     markers.add(marker)
         return markers

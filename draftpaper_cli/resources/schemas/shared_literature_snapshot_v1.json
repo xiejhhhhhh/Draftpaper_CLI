@@ -1,0 +1,31 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "dpl.shared_literature_snapshot.v1",
+  "title": "Committed Core literature snapshot for read-only consumers",
+  "type": "object",
+  "required": ["schema_version", "producer", "project_id", "scope", "status", "commit_id", "registry_hash", "snapshot_hash", "items"],
+  "properties": {
+    "schema_version": {"const": "dpl.shared_literature_snapshot.v1"},
+    "producer": {"const": "Draftpaper-loop"},
+    "project_id": {"type": ["string", "null"]},
+    "scope": {"enum": ["candidates", "active", "confirmed"]},
+    "status": {"enum": ["available", "migration_required", "awaiting_admission", "awaiting_confirmation"]},
+    "commit_id": {"type": ["string", "null"]},
+    "registry_hash": {"type": ["string", "null"]},
+    "snapshot_hash": {"type": ["string", "null"]},
+    "membership": {"$ref": "#/$defs/membership"},
+    "items": {"type": "array", "items": {"type": "object", "required": ["work_id", "canonical_work_id", "title"], "properties": {"core_review_state": {"$ref": "#/$defs/recordState"}, "admission_assessment": {"$ref": "#/$defs/admissionAssessment"}, "parse_requirement_state": {"$ref": "#/$defs/parseRequirement"}, "document_parses": {"type": ["array", "null"], "items": {"type": "object", "properties": {"verified_capabilities": {"$ref": "#/$defs/parseCapabilities"}}, "additionalProperties": true}}}, "additionalProperties": true}}
+  },
+  "$defs": {
+    "admissionAssessment": {"type": "object", "required": ["decision", "reason", "source", "receipt_hash"], "properties": {"decision": {"enum": ["accepted", "excluded", "deferred"]}, "reason": {"type": "string"}, "source": {"const": "verified_core_receipt"}, "receipt_hash": {"type": "string", "pattern": "^sha256:[a-f0-9]{64}$"}}, "additionalProperties": false},
+    "parseCapabilities": {"type": "array", "items": {"enum": ["text", "tables", "formulas"]}, "uniqueItems": true},
+    "parseRequirement": {"type": "object", "required": ["required", "status", "reason"], "properties": {"required": {"allOf": [{"$ref": "#/$defs/parseCapabilities"}], "minItems": 1}, "status": {"enum": ["satisfied", "unavailable"]}, "reason": {"type": "string", "minLength": 1}}, "additionalProperties": false},
+    "receiptHash": {"type": ["string", "null"], "pattern": "^sha256:[a-f0-9]{64}$"},
+    "workIds": {"type": "array", "items": {"type": "string", "minLength": 1}, "uniqueItems": true},
+    "admission": {"type": "object", "required": ["status", "reason", "receipt_hash"], "properties": {"status": {"enum": ["not_established", "valid", "invalid"]}, "reason": {"type": "string"}, "receipt_hash": {"$ref": "#/$defs/receiptHash"}}, "additionalProperties": false},
+    "confirmation": {"type": "object", "required": ["status", "reason", "receipt_hash"], "properties": {"status": {"enum": ["not_established", "confirmed", "stale"]}, "reason": {"type": "string"}, "receipt_hash": {"$ref": "#/$defs/receiptHash"}}, "additionalProperties": false},
+    "recordState": {"type": "object", "required": ["admission", "confirmation", "deep_reading"], "properties": {"admission": {"enum": ["not_established", "accepted", "excluded", "deferred", "unverified"]}, "confirmation": {"enum": ["not_established", "confirmed", "stale"]}, "deep_reading": {"const": "not_established"}}, "additionalProperties": false},
+    "membership": {"type": "object", "required": ["admission", "confirmation", "active_work_ids", "confirmed_work_ids", "decisions"], "properties": {"admission": {"$ref": "#/$defs/admission"}, "confirmation": {"$ref": "#/$defs/confirmation"}, "active_work_ids": {"$ref": "#/$defs/workIds"}, "confirmed_work_ids": {"$ref": "#/$defs/workIds"}, "decisions": {"type": "object", "additionalProperties": {"enum": ["accepted", "excluded", "deferred"]}}}, "additionalProperties": false}
+  },
+  "additionalProperties": true
+}

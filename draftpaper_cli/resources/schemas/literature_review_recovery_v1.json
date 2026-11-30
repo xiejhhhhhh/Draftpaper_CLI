@@ -1,0 +1,45 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "dpl.literature_review_recovery.v1",
+  "type": "object",
+  "required": ["schema_version", "project_id", "notes"],
+  "properties": {
+    "schema_version": {"const": "dpl.literature_review_recovery.v1"},
+    "project_id": {"type": "string", "minLength": 1},
+    "notes": {"type": "object", "additionalProperties": {"$ref": "#/$defs/note"}}
+  },
+  "additionalProperties": false,
+  "$defs": {
+    "digest": {"type": "string", "pattern": "^sha256:[a-f0-9]{64}$"},
+    "localized": {
+      "type": "object", "required": ["zh-CN", "en"],
+      "properties": {"zh-CN": {"type": "string"}, "en": {"type": "string"}},
+      "additionalProperties": false
+    },
+    "note": {
+      "type": "object",
+      "required": ["source", "placement", "identity_hash", "analysis_hash", "fields", "reading_statement", "reason"],
+      "properties": {
+        "source": {
+          "type": "object", "required": ["path", "sha256", "record"],
+          "properties": {
+            "path": {"type": "string", "minLength": 1}, "sha256": {"$ref": "#/$defs/digest"},
+            "record": {"type": "integer", "minimum": 1}, "line": {"type": "integer", "minimum": 1}
+          },
+          "additionalProperties": false
+        },
+        "placement": {"enum": ["primary", "historical"]},
+        "identity_hash": {"$ref": "#/$defs/digest"},
+        "analysis_hash": {"$ref": "#/$defs/digest"},
+        "fields": {
+          "type": "object", "minProperties": 1,
+          "propertyNames": {"enum": ["one_sentence", "research_question", "data_used", "methods", "scientific_results", "limitations", "relevance_to_study"]},
+          "additionalProperties": {"$ref": "#/$defs/localized"}
+        },
+        "reading_statement": {"$ref": "#/$defs/localized"},
+        "reason": {"$ref": "#/$defs/localized"}
+      },
+      "additionalProperties": false
+    }
+  }
+}

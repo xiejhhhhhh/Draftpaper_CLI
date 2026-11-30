@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 import copy
 from dataclasses import dataclass
+from functools import wraps
 from pathlib import Path
 from typing import Any
 
@@ -47,6 +48,16 @@ def _project_json_path(project: str | Path) -> Path:
     return path / "project.json"
 
 
+def _project_locked(function):
+    @wraps(function)
+    def wrapped(project, *args, **kwargs):
+        with file_lock(_project_json_path(project).parent):
+            return function(project, *args, **kwargs)
+
+    return wrapped
+
+
+@_project_locked
 def load_project(project: str | Path) -> ProjectState:
     """Load a staged paper project from a project directory or project.json path."""
     json_path = _project_json_path(project)
@@ -71,6 +82,7 @@ def _manifest_path(project_path: Path, stage: str) -> Path:
     return _stage_dir(project_path, stage) / "stage_manifest.json"
 
 
+@_project_locked
 def inspect_project_migration(project: str | Path) -> dict[str, Any]:
     """Return a read-only migration plan for an older project."""
     json_path = _project_json_path(project)
@@ -92,6 +104,7 @@ def inspect_project_migration(project: str | Path) -> dict[str, Any]:
     }
 
 
+@_project_locked
 def migrate_project(project: str | Path) -> dict[str, Any]:
     """Explicitly migrate project directories, stage metadata, and manifests."""
     json_path = _project_json_path(project)
@@ -185,6 +198,7 @@ def _dependent_stages(state: ProjectState, changed_stage: str) -> list[str]:
     return dependents
 
 
+@_project_locked
 def update_stage_status(project: str | Path, stage: str, status: str) -> ProjectState:
     """Update a stage status and keep project metadata plus stage manifest synchronized."""
     _require_status(status)
@@ -208,6 +222,7 @@ def update_stage_status(project: str | Path, stage: str, status: str) -> Project
     return _save_project(state, stage_names=selected)
 
 
+@_project_locked
 def mark_stage_stale(project: str | Path, stage: str, *, include_self: bool = False) -> list[str]:
     """Mark all stages that depend on `stage` as stale, recursively."""
     state = load_project(project)
@@ -225,6 +240,7 @@ def mark_stage_stale(project: str | Path, stage: str, *, include_self: bool = Fa
     return changed
 
 
+@_project_locked
 def mark_stages_stale(project: str | Path, stages: list[str]) -> list[str]:
     """Mark an explicit set of stages stale without recursive dependency expansion."""
     state = load_project(project)
@@ -242,6 +258,7 @@ def mark_stages_stale(project: str | Path, stages: list[str]) -> list[str]:
     return changed
 
 
+@_project_locked
 def mark_stage_roots_stale(project: str | Path, stages: list[str]) -> list[str]:
     """Mark stage roots and every transitive dependent stale in one state update."""
     state = load_project(project)
@@ -262,6 +279,7 @@ def mark_stage_roots_stale(project: str | Path, stages: list[str]) -> list[str]:
     return changed
 
 
+@_project_locked
 def update_project_state(
     project: str | Path,
     *,
@@ -288,6 +306,7 @@ def update_project_state(
     return _save_project(state, stage_names=selected)
 
 
+@_project_locked
 def validate_project(project: str | Path) -> dict[str, Any]:
     """Validate project metadata, required directories, and stage manifests."""
     issues: list[dict[str, str]] = []

@@ -7,6 +7,26 @@ from typing import Any
 
 
 IDENTIFIER_FIELDS = ("doi", "pmid", "pmcid", "arxiv_id", "bibcode", "openalex_id")
+ARXIV_DOI_PREFIX = "10.48550/arxiv."
+ARXIV_TOKEN = r"(?P<arxiv_id>[0-9]{4}\.[0-9]{4,5}|[a-z.-]+/[0-9]{7})(?P<arxiv_version>v[1-9][0-9]*)?"
+_OPENALEX_WORK_ID = re.compile(r"(?:https://openalex\.org/)?(?:works/)?(w[1-9][0-9]{0,18})", re.ASCII)
+
+
+def normalize_openalex_work_id(value: Any) -> str:
+    """Return the short work ID, not an author ID or a generic locator."""
+    match = _OPENALEX_WORK_ID.fullmatch(value.strip().lower()) if isinstance(value, str) else None
+    return match[1] if match else ""
+
+
+def observed_openalex_work_id(item: dict[str, Any]) -> str:
+    native_id = normalize_openalex_work_id(item.get("openalex_id"))
+    if native_id and any(
+        isinstance(row, dict) and row.get("provider") == "openalex"
+        and normalize_openalex_work_id(row.get("openalex_id")) == native_id
+        for row in item.get("source_records") or []
+    ):
+        return native_id
+    return ""
 
 
 def _clean_identifier(value: Any) -> str:

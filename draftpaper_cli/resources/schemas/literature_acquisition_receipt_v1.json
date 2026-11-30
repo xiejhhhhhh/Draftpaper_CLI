@@ -1,0 +1,17 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "dpl.literature_acquisition_receipt.v1",
+  "title": "Immutable acquired material; scientific identity remains separately assessed",
+  "type": "object",
+  "required": ["schema_version", "request_id", "work_id", "status", "identity_status", "path", "sha256"],
+  "properties": {
+    "schema_version": {"const": "dpl.literature_acquisition_receipt.v1"},
+    "request_id": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+    "work_id": {"type": "string", "minLength": 1},
+    "status": {"const": "material_available"},
+    "identity_status": {"const": "requires_postfetch_assessment"},
+    "path": {"type": "string", "pattern": "^references/fulltext/objects/[a-f0-9]{8}-[a-f0-9]{16}\\.json$"},
+    "sha256": {"type": "string", "pattern": "^sha256:[a-f0-9]{64}$"}
+  },
+  "additionalProperties": false
+}

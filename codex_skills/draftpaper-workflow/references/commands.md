@@ -134,6 +134,15 @@ python -m draftpaper_cli.cli revise-research-plan --project <repo>\projects\my_p
 
 The command writes `references/literature_summaries/index.html` plus one HTML summary per retained paper. Each summary records the search context, search query, recommended manuscript section, ranking scores, metadata, and structured reading notes. The ranking fields in `references/literature_items.json` are `relevance_score`, `authority_score`, `citation_authority_score`, `journal_score`, and `citation_weight`; high `citation_weight` papers should be preferred by the matching writing stage.
 
+The independent review workbench is `references/review/index.html`; show both index paths. After initial screening, select works and depth in `qa/reading_plan.json` (unique `work_id` and `required_material` of `abstract` or `fulltext` per work). Register the scope before submitting analyses:
+
+```powershell
+python -m draftpaper_cli.cli rebuild-literature-index --project <project> --reading-plan qa/reading_plan.json --record-reading-plan
+python -m draftpaper_cli.cli rebuild-literature-index --project <project>
+```
+
+The ordinary rebuild rechecks the saved scope against current evidence and reports `review_publication.reading`. Changes need a top-level `reason` in the full replacement list. A successful command exit is not proof of complete reading. Do not confirm the scientific corpus from this result.
+
 `citation_evidence.csv` maps context to manuscript section: idea -> introduction, data -> data, methods -> methods. If later Data or Methods drafts do not cite any evidence keys from their matching context, `quality-check` reports a context-reference warning. Literature candidates without abstracts are first sent through DraftPaper's project-level `paper_fetch_adapter` when data/methods usable evidence is below five. The adapter writes `references/paper_fetch_queries.txt`, `references/paper_fetch_manifest.json`, and fetched files under `references/fulltext/`. If paper-fetch cannot recover readable evidence, keep the usable data/methods references that exist and let idea-context papers fill the remaining reference budget.
 
 `preflight-research-feasibility` runs before `generate-plan` and records whether the idea, literature, journal profile, and currently known data roles can support a concrete research blueprint. `generate-plan` also writes target-journal anchor papers and a novelty-overlap report. If it returns `blocked_high_similarity`, stop and ask the user whether to continue, revise, or abandon the current framing before rerunning with `--allow-high-similarity`. `assess-research-plan-feasibility` then checks the generated figure storyboard and method/data roles before downstream acquisition and code generation. If it blocks, `revise-research-plan` writes `research_plan/research_plan_revision_suggestions.json`, `research_plan/research_plan_revision_suggestions.md`, and `research_plan/research_scope_decision.json`; the repair policy is to try data/method repair first, then narrow the research plan only when the missing evidence cannot be supplied.

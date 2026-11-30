@@ -11,9 +11,10 @@ from pathlib import Path
 from typing import Any
 
 from ..project_system_of_record import managed_artifact_contracts
+from ..artifact_namespaces import is_extension_artifact_path
 
 
-_FORBIDDEN_PREFIXES = (".git/", "guidance/", "guidance_reviews/", "tmp/")
+_FORBIDDEN_PREFIXES = (".git/", "tmp/")
 
 
 @dataclass(frozen=True)
@@ -56,7 +57,7 @@ class ScopedArtifactReader:
             relative = candidate.relative_to(self.root).as_posix()
         except ValueError as exc:
             raise PermissionError("artifact path escapes the project root") from exc
-        if relative.startswith(_FORBIDDEN_PREFIXES):
+        if relative.startswith(_FORBIDDEN_PREFIXES) or is_extension_artifact_path(relative):
             raise PermissionError(f"artifact path is outside the extension evidence boundary: {relative}")
         if not any(fnmatch.fnmatchcase(relative, pattern) for pattern in self.allowed_globs):
             raise PermissionError(f"artifact path is outside the extension grant: {relative}")

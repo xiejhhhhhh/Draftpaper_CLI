@@ -16,6 +16,7 @@ from .code_sources.base import canonical_url, normalize_work_id
 from .code_sources.github import github_record_from_metadata, search_github
 from .code_sources.zenodo import search_zenodo, zenodo_record_from_metadata
 from .html_utils import write_html_report
+from .literature_metrics import reference_citation_count
 from .project_scaffold import _write_json
 from .project_state import load_project
 
@@ -349,16 +350,26 @@ def _write_outputs(root: Path, records: list[dict[str, Any]], provenance: dict[s
     write_html_report(root / CODE_INDEX_HTML, _render_index(records, provenance), title="科研代码来源")
     write_html_report(root / CODE_QUALITY_HTML, _render_quality(records), title="科研代码来源质量审计")
     literature_items_path = root / "references" / "literature_items.json"
+    publication = {}
     if literature_items_path.is_file():
-        from .references import write_literature_html_summaries
+        from .literature_reading_plan import READING_BATCH_PATH
+        from .literature_review_localization import STORE as TRANSLATION_STORE
+        from .literature_transactions import committed_literature_artifact_hashes
+        from .references import refresh_committed_literature_views, write_literature_html_summaries
 
-        write_literature_html_summaries(root / "references", _items(literature_items_path))
+        owned = committed_literature_artifact_hashes(root)
+        if any(relative in owned or (root / relative).exists() or (root / relative).is_symlink()
+               for relative in (READING_BATCH_PATH, TRANSLATION_STORE)):
+            publication = refresh_committed_literature_views(root)
+        else:
+            write_literature_html_summaries(root / "references", _items(literature_items_path))
     return {
         "code_sources": CODE_SOURCES_JSON,
         "code_source_provenance": CODE_PROVENANCE_JSON,
         "code_source_candidates": CODE_CANDIDATES_JSON,
         "code_source_index": CODE_INDEX_HTML,
         "code_source_quality": CODE_QUALITY_HTML,
+        **publication,
     }
 
 
@@ -419,7 +430,7 @@ def enrich_literature_code_leads(
     for record in records:
         work_item = work_lookup.get(str(record.get("work_id")), {})
         signals = dict(record.get("quality_signals") or {})
-        signals.setdefault("paper_citation_count", work_item.get("citation_count") or work_item.get("citationCount"))
+        signals.setdefault("paper_citation_count", reference_citation_count(work_item))
         signals.setdefault("software_citation_count", work_item.get("software_citation_count"))
         record["quality_signals"] = signals
         score_code_source(record)

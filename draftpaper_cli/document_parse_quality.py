@@ -3,17 +3,111 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Iterable, Mapping
+from html.parser import HTMLParser
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 
-def extract_pypdf_pages(path: str | Path, *, max_pages: int | None = None) -> list[dict[str, Any]]:
+EXTRACTION_QUALITY_POLICY = "dpl.extraction_quality.standard_sections.v2"
+PARSE_CAPABILITIES = frozenset({"text", "tables", "formulas"})
+
+
+def parse_capability_requirements(values: Iterable[str]) -> frozenset[str]:
+    if not isinstance(values, (list, tuple, set, frozenset)) or any(
+        not isinstance(value, str) or value not in PARSE_CAPABILITIES for value in values
+    ):
+        raise ValueError("Parse capabilities must be explicit text, tables or formulas names")
+    return frozenset(values)
+
+
+class _TableContentParser(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.table = self.row = self.cell = 0
+        self.has_content = False
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag == "table":
+            self.table += 1
+        elif self.table and tag == "tr":
+            self.row += 1
+        elif self.table and self.row and tag in {"td", "th"}:
+            self.cell += 1
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "table":
+            self.table = max(0, self.table - 1)
+            if not self.table:
+                self.row = self.cell = 0
+        elif tag == "tr":
+            self.row = max(0, self.row - 1)
+            self.cell = 0
+        elif tag in {"td", "th"}:
+            self.cell = max(0, self.cell - 1)
+
+    def handle_data(self, data: str) -> None:
+        if self.table and self.row and self.cell and data.strip():
+            self.has_content = True
+
+
+def _has_table_markup(text: str) -> bool:
+    lines = text.splitlines()
+    for index in range(1, len(lines) - 1):
+        header, separator, row = lines[index - 1:index + 2]
+        cells = [cell.strip() for cell in separator.strip().strip("|").split("|")]
+        if all("|" in line for line in (header, separator, row)) and len(cells) >= 2 and all(
+            re.fullmatch(r":?-{3,}:?", cell) for cell in cells
+        ) and any(cell.strip() for cell in row.strip().strip("|").split("|")):
+            return True
+    if "<table" in text.lower():
+        parser = _TableContentParser()
+        parser.feed(text)
+        return parser.has_content
+    return False
+
+
+def normalized_parse_capabilities(document: Mapping[str, Any]) -> set[str]:
+    """Report present structures, not completeness or scientific correctness."""
+    quality = document.get("quality")
+    if not isinstance(quality, Mapping) or quality.get("status") not in (
+        "passed", "remote_markdown", "remote_structured",
+    ):
+        return set()
+    pages = document.get("pages")
+    if not isinstance(pages, list):
+        return set()
+    capabilities = set()
+    for page in pages:
+        blocks = page.get("blocks") if isinstance(page, Mapping) else None
+        if not isinstance(blocks, list):
+            continue
+        texts = []
+        for block in blocks:
+            text = block.get("text") if isinstance(block, Mapping) else None
+            if not isinstance(text, str) or not text.strip():
+                continue
+            texts.append(text)
+            capabilities.add("text")
+            if block.get("type") in ("table", "table_body"):
+                capabilities.add("tables")
+            if block.get("type") in ("formula", "equation", "interline_equation"):
+                capabilities.add("formulas")
+        text = "\n".join(texts)
+        if _has_table_markup(text):
+            capabilities.add("tables")
+        if re.search(r"\$\$\s*\S[\s\S]*?\$\$|\\\[\s*\S[\s\S]*?\\\]", text):
+            capabilities.add("formulas")
+    return capabilities
+
+
+def extract_pypdf_pages(path: str | Path | BinaryIO, *, max_pages: int | None = None) -> list[dict[str, Any]]:
     try:
         from pypdf import PdfReader
     except Exception:
         return []
     try:
-        reader = PdfReader(str(path))
+        reader = PdfReader(str(path) if isinstance(path, (str, Path)) else path)
     except Exception:
         return []
     pages: list[dict[str, Any]] = []
@@ -52,10 +146,11 @@ def assess_extraction_quality(pages: list[dict[str, Any]], *, purpose: str = "ev
         reasons.append("fragmented_text")
     if repeated_lines and len(repeated_lines) >= 2:
         reasons.append("repeated_header_footer_suspected")
-    if purpose in {"tables", "formulas", "evidence", "full"} and not re.search(r"\b(method|result|discussion|table|figure|方法|结果|讨论|表|图)\b", text, flags=re.I):
+    if purpose in {"tables", "formulas", "evidence", "full"} and not re.search(r"\b(methods?|results?|discussion|table|figure|方法|结果|讨论|表|图)\b", text, flags=re.I):
         reasons.append("requested_section_or_block_missing")
     return {
         "schema_version": "dpl.extraction_quality.v1",
+        "policy_id": EXTRACTION_QUALITY_POLICY,
         "status": "passed" if not reasons else "upgrade_recommended",
         "purpose": purpose,
         "page_count": page_count,

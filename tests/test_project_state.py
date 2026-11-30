@@ -25,9 +25,19 @@ class ProjectStateTests(unittest.TestCase):
 
             self.assertEqual(state.path, created.path)
             self.assertEqual(state.metadata["project_id"], created.project_id)
-            self.assertRegex(state.metadata["project_id"], r"^[0-9a-f]{8}$")
+            self.assertRegex(state.metadata["project_id"], r"^[0-9a-f]{32}$")
             self.assertEqual(state.stage_names[0], "idea")
             self.assertIn("results", state.stage_names)
+
+    def test_explicit_reinitialization_preserves_existing_legacy_project_id(self) -> None:
+        from draftpaper_cli.project_state import load_project
+
+        with tempfile.TemporaryDirectory() as tmp:
+            created = create_project(root=tmp, idea="Legacy identity", field="science", project_id_override="a1b2c3d4")
+            reopened = create_project(root=tmp, idea="Legacy identity", field="science", overwrite=True)
+            self.assertEqual(reopened.path, created.path)
+            self.assertEqual(reopened.project_id, "a1b2c3d4")
+            self.assertEqual(load_project(reopened.path).metadata["project_id"], created.project_id)
 
     def test_validate_project_reports_missing_manifest(self) -> None:
         from draftpaper_cli.project_state import validate_project

@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable
 
+from ..artifact_namespaces import is_extension_artifact_path
 from ..passport import project_root, utc_now
 from ..state_kernel import append_jsonl_locked
 
@@ -115,7 +116,7 @@ def _artifact_paths(value: Any, root: Path) -> Iterable[str]:
             relative = candidate.relative_to(root).as_posix()
         except (OSError, ValueError):
             return
-        if candidate.is_file() and not relative.startswith((".git/", "guidance/", "guidance_reviews/")):
+        if candidate.is_file() and not relative.startswith(".git/") and not is_extension_artifact_path(relative):
             yield relative
 
 
@@ -124,7 +125,7 @@ def _is_learning_source(relative: str) -> bool:
     parent_parts = normalized.split("/")[:-1]
     return not (
         normalized in _ADMINISTRATIVE_ARTIFACTS
-        or normalized.startswith((".draftpaper/", "guidance/", "guidance_reviews/"))
+        or normalized.startswith(".draftpaper/") or is_extension_artifact_path(normalized)
         or normalized.endswith("/stage_manifest.json")
         or any(part.endswith("_history") for part in parent_parts)
     )

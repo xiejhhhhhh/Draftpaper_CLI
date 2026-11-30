@@ -16,6 +16,7 @@ from .passport import (
     PassportError,
     append_integrity_event,
     collect_artifacts,
+    is_literature_material_artifact,
     load_project_passport,
     project_root,
     read_jsonl,
@@ -129,9 +130,9 @@ def _stage_sort_key(stage: str) -> int:
         return len(STAGE_ORDER)
 
 
-def _artifact_maps(project: str | Path) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
+def _artifact_maps(project: str | Path, *, include_literature_material: bool = True) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
     project_path = project_root(project)
-    passport = load_project_passport(project_path)
+    passport = load_project_passport(project_path, include_literature_material=include_literature_material)
     baseline = {
         str(item.get("path")): item
         for item in (passport.get("artifacts") or [])
@@ -139,11 +140,12 @@ def _artifact_maps(project: str | Path) -> tuple[dict[str, dict[str, Any]], dict
             isinstance(item, dict)
             and item.get("path")
             and not _is_managed_state_artifact(str(item.get("path")))
+            and (include_literature_material or not is_literature_material_artifact(str(item["path"])))
         )
     }
     current = {
         str(item.get("path")): item
-        for item in collect_artifacts(project_path)
+        for item in collect_artifacts(project_path, include_literature_material=include_literature_material)
         if (
             isinstance(item, dict)
             and item.get("path")
@@ -153,10 +155,10 @@ def _artifact_maps(project: str | Path) -> tuple[dict[str, dict[str, Any]], dict
     return baseline, current
 
 
-def detect_artifact_drift(project: str | Path) -> dict[str, Any]:
+def detect_artifact_drift(project: str | Path, *, include_literature_material: bool = True) -> dict[str, Any]:
     """Compare current artifact hashes against project_passport.yaml without mutating state."""
     project_path = project_root(project)
-    baseline, current = _artifact_maps(project_path)
+    baseline, current = _artifact_maps(project_path, include_literature_material=include_literature_material)
     changed = []
     missing = []
     added = []
@@ -247,6 +249,8 @@ def detect_artifact_drift(project: str | Path) -> dict[str, Any]:
             else "clean"
         ),
         "project_path": str(project_path),
+        "verification_scope": "full" if include_literature_material else "status_without_literature_material",
+        "verification_complete": include_literature_material,
         "drift_count": drift_count,
         "meaningful_drift_count": meaningful_drift_count,
         "byte_only_count": byte_only_count,

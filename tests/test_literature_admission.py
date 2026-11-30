@@ -134,6 +134,31 @@ def test_prepare_packet_requires_explicit_decisions_and_hash_binds_sources(tmp_p
     assert {row["recommended_decision"] for row in packet["candidates"]} == {"review_required", "exclude"}
 
 
+def test_admission_packet_assigns_screening_to_agent_and_humans_only_correct(tmp_path: Path) -> None:
+    project = _project(tmp_path)
+    build_literature_admission_packet(project)
+    packet = json.loads((project / ADMISSION_PACKET_PATH).read_text(encoding="utf-8"))
+    assert packet["policy"]["screening_decision_owner"] == "agent"
+    assert packet["policy"]["human_screening_role"] == "correction_only"
+    assert packet["policy"]["confirmation_is_separate"] is True
+    markdown = (project / "references/literature_admission_packet.zh-CN.md").read_text(encoding="utf-8")
+    assert "AI 先完成" in markdown and "人工仅纠正" in markdown
+
+
+def test_activation_rejects_input_changes_after_review(tmp_path: Path) -> None:
+    project = _project(tmp_path)
+    packet = build_literature_admission_packet(project)
+    decisions = project / "decisions.json"
+    _write(decisions, _decisions(packet["packet_hash"]))
+    usage_path = project / "references/reference_usage_plan.json"
+    usage = json.loads(usage_path.read_text(encoding="utf-8"))
+    usage["entries"][0]["claim_scope"] = "Changed scientific role after packet review"
+    _write(usage_path, usage)
+    with pytest.raises(LiteratureAdmissionError, match="[Cc]hanged|[Ss]tale"):
+        activate_literature_corpus(project, packet_hash=packet["packet_hash"], decision_file=str(decisions))
+    assert not (project / ACTIVE_LITERATURE_PATH).exists()
+
+
 def test_activation_writes_only_explicitly_accepted_items(tmp_path: Path) -> None:
     project = _project(tmp_path)
     packet = build_literature_admission_packet(project)
@@ -152,6 +177,33 @@ def test_activation_writes_only_explicitly_accepted_items(tmp_path: Path) -> Non
     assert [item["bibtex_key"] for item in active["items"]] == ["Accepted2024"]
     assert receipt["excluded_citation_keys"] == ["Rejected2024"]
     assert active["policy"]["requires_confirm_literature_corpus"] is True
+
+
+def test_prepare_bootstraps_missing_usage_without_accepting_candidates(tmp_path: Path) -> None:
+    project = _project(tmp_path)
+    references = project / "references"
+    items = json.loads((references / "literature_items.json").read_text(encoding="utf-8"))["items"]
+    _write(references / "literature_items.json", items)
+    (references / "reference_usage_plan.json").unlink()
+
+    result = build_literature_admission_packet(project)
+
+    usage = json.loads((references / "reference_usage_plan.json").read_text(encoding="utf-8"))
+    assert {row["citation_key"] for row in usage["entries"]} == {"Accepted2024", "Rejected2024"}
+    assert not (project / ACTIVE_LITERATURE_PATH).exists()
+    packet = json.loads((project / ADMISSION_PACKET_PATH).read_text(encoding="utf-8"))
+    assert packet["packet_hash"] == result["packet_hash"]
+    assert all(row["role_summary"] for row in packet["candidates"])
+
+
+def test_prepare_preserves_existing_project_role_assignments(tmp_path: Path) -> None:
+    project = _project(tmp_path)
+    usage = project / "references" / "reference_usage_plan.json"
+    before = usage.read_bytes()
+
+    build_literature_admission_packet(project)
+
+    assert usage.read_bytes() == before
 
 
 def test_activation_rejects_incomplete_decision_manifest(tmp_path: Path) -> None:

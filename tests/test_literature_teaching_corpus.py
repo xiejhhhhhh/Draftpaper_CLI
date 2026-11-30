@@ -32,6 +32,7 @@ def _enrichment_hash(document: dict[str, object]) -> str:
 
 
 def _project(tmp_path: Path) -> Path:
+    _write(tmp_path / "project.json", {"project_id": "fixture", "stages": {}})
     references = tmp_path / "references"
     _write(
         references / "reference_registry.json",

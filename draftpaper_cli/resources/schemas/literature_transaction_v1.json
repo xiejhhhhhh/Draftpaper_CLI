@@ -1,0 +1,15 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "dpl.literature_transaction.v1",
+  "title": "Recoverable managed literature write journal",
+  "type": "object",
+  "required": ["schema_version", "transaction_id", "status", "outputs"],
+  "properties": {
+    "schema_version": {"const": "dpl.literature_transaction.v1"},
+    "transaction_id": {"type": "string", "pattern": "^[a-f0-9]{32}$"},
+    "status": {"enum": ["applying", "committed", "rolled_back"]},
+    "backup_cleanup": {"enum": ["pending", "complete"]},
+    "outputs": {"type": "array", "items": {"type": "object", "required": ["path", "existed", "sha256"], "properties": {"path": {"type": "string", "minLength": 1}, "existed": {"type": "boolean"}, "sha256": {"type": ["string", "null"]}}, "additionalProperties": false}}
+  },
+  "additionalProperties": false
+}

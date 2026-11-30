@@ -17,6 +17,18 @@ COMMANDS_MD = SKILL_DIR / "references" / "commands.md"
 
 
 class CodexSkillWrapperTests(unittest.TestCase):
+    def test_agent_performs_screening_before_human_corrections(self) -> None:
+        content = SKILL_MD.read_text(encoding="utf-8")
+        self.assertIn("Agent decides accept/exclude/defer with reasons", content)
+        self.assertIn("humans correct", content)
+        self.assertIn("Agent fills gaps", content)
+        self.assertIn("Reuse current decisions", content)
+
+    def test_incomplete_rollback_requires_preserving_unattributed_files(self) -> None:
+        content = SKILL_MD.read_text(encoding="utf-8")
+        self.assertIn("preserve unattributed files", content)
+        self.assertIn("Never blindly restore/rerun", content)
+
     def test_skill_wrapper_files_exist(self) -> None:
         self.assertTrue(SKILL_MD.exists())
         self.assertTrue(OPENAI_YAML.exists())

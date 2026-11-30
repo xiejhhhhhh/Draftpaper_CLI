@@ -14,6 +14,7 @@ from pathlib import Path
 from draftpaper_cli.journal_profile import resolve_journal_template
 from draftpaper_cli.command_registry import command_spec
 from draftpaper_cli.project_scaffold import create_project
+from draftpaper_cli.write_set_guard import WriteSetGuard
 
 
 AAS_TEMPLATE_HTML = """
@@ -35,8 +36,32 @@ Abstract text.
 </body></html>
 """
 
+ELSARTICLE_TEMPLATE_HTML = r"""<html><pre>
+\documentclass[preprint,12pt,authoryear]{elsarticle}
+\begin{document}
+\begin{frontmatter}\title{Example}\end{frontmatter}
+\bibliographystyle{elsarticle-harv}
+\end{document}
+</pre></html>"""
+
 
 class JournalProfileTests(unittest.TestCase):
+    def test_elsevier_template_keeps_resolved_class_frontmatter_and_style(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            project = create_project(root=tmp, idea="Potato plot score prediction", field="agriculture machine learning",
+                                     target_journal="Computers and Electronics in Agriculture")
+            html = Path(tmp)/"elsevier.html"
+            html.write_text(ELSARTICLE_TEMPLATE_HTML, encoding="utf-8")
+            result = resolve_journal_template(project.path, from_html=html)
+            template = Path(result["latex_template"]).read_text(encoding="utf-8")
+            self.assertEqual(result["documentclass"], "elsarticle")
+            self.assertIn(r"\documentclass[preprint,12pt,authoryear]{elsarticle}", template)
+            self.assertIn(r"\begin{frontmatter}", template)
+            self.assertIn(r"\journal{Computers and Electronics in Agriculture}", template)
+            self.assertIn(r"\bibliographystyle{elsarticle-harv}", template)
+            self.assertIn("%%DRAFTPAPER_SECTIONS%%", template)
+            self.assertNotIn(r"\documentclass[11pt]{article}", template)
+
     def test_journal_template_command_allows_only_derived_reference_registry_writes(self) -> None:
         spec = command_spec("resolve-journal-template")
         self.assertIsNotNone(spec)
@@ -45,6 +70,45 @@ class JournalProfileTests(unittest.TestCase):
         self.assertIn("references/reference_registry.json", spec.allowed_write_globs)
         self.assertIn("references/supplemental_bibliography_merge_report.json", spec.allowed_write_globs)
         self.assertNotIn("references/**", spec.allowed_write_globs)
+
+    def test_journal_template_declares_its_nested_reference_transaction_receipts(self) -> None:
+        spec = command_spec("resolve-journal-template")
+        for path in (".draftpaper/literature_transaction.json", "references/literature_commit.json",
+                     "references/literature_output_manifest.json"):
+            self.assertIn(path, spec.allowed_write_globs)
+        self.assertNotIn("references/**", spec.allowed_write_globs)
+        self.assertNotIn("**/*", spec.allowed_write_globs)
+
+    def test_journal_template_with_library_stays_inside_its_write_contract(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            project = create_project(root=tmp, idea="UAV potato score prediction", field="agriculture machine learning",
+                                     target_journal="Computers and Electronics in Agriculture")
+            html = Path(tmp)/"template.html"
+            html.write_text(AAS_TEMPLATE_HTML, encoding="utf-8")
+            (project.path/"references/library.bib").write_text(
+                '@article{sample2021,title={A potato imaging study},author={Smith, Alice},'
+                'year={2021},journal={Computers and Electronics in Agriculture},'
+                'doi={10.1234/test}}', encoding="utf-8")
+            guard = WriteSetGuard(project.path, command_spec("resolve-journal-template"))
+            with guard.observe_managed_writes():
+                resolve_journal_template(project.path, from_html=html)
+            report = guard.assess()
+            self.assertEqual(report["violations"], [])
+            for path in ("journal_profile/journal_guidelines.md", "journal_profile/template_main.tex",
+                         "journal_profile/template_source.html", "latex/template/main.tex"):
+                self.assertIn(path, report["attributed_write_set"])
+
+    def test_template_text_outputs_are_owned_for_rollback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            project = create_project(root=tmp, idea="Template ownership", field="agriculture", target_journal="CEA")
+            html = Path(tmp)/"template.html"
+            html.write_text(AAS_TEMPLATE_HTML, encoding="utf-8")
+            guard = WriteSetGuard(project.path, command_spec("resolve-journal-template"))
+            with guard.observe_managed_writes():
+                resolve_journal_template(project.path, from_html=html)
+            report = guard.assess()
+            self.assertNotIn("journal_profile/template_source.html", report["unattributed_changes"])
+            self.assertNotIn("latex/template/main.tex", report["unattributed_changes"])
 
     def test_research_preflight_command_owns_research_plan_outputs(self) -> None:
         spec = command_spec("preflight-research-feasibility")

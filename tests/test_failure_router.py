@@ -55,6 +55,26 @@ def test_compact_cli_payload_keeps_decision_issues_artifacts_and_next_action() -
     assert "large_debug_payload" not in compact
 
 
+def test_compact_literature_search_distinguishes_partial_discovery_from_a_clean_empty_result() -> None:
+    report = "references/literature_provider_report.json"
+    for provider_status, partial in (("success_with_items", True), ("success_empty", False)):
+        compact = compact_payload({
+            "status": "written",
+            **{f"other_{index}_report": f"references/report-{index}.json" for index in range(9)},
+            "item_count": 0,
+            "provider_status": provider_status,
+            "partial_provider_failure": partial,
+            "literature_provider_report": report,
+            "provider_queries": [{"attempts": ["details belong in the report"]}],
+        })
+        assert compact["status"] == "written"
+        assert compact["item_count"] == 0
+        assert compact["provider_status"] == provider_status
+        assert compact["partial_provider_failure"] is partial
+        assert compact["literature_provider_report"] == report
+        assert "provider_queries" not in compact
+
+
 def test_checkpoint_cli_output_leads_with_the_readable_page_and_defers_the_audit() -> None:
     decision = {
         "project_relative_path": "review/checkpoints/core/stage_summary.zh-CN.html",

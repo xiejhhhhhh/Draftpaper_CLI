@@ -221,6 +221,26 @@ def test_status_and_doctor_surface_literature_provider_errors(tmp_path: Path) ->
     finding = next(item for item in doctor["findings"] if item["category"] == "literature_provider")
     assert finding["severity"] == "warning"
     assert "rate" in finding["cause"].lower()
+    assert finding["automatic_or_manual"] == "manual"
+    assert finding["next_command"] is None
+
+
+def test_doctor_reports_missing_provider_coverage_even_with_candidates(tmp_path: Path) -> None:
+    project = create_project(root=tmp_path, idea="Provider diagnostics", field="workflow engineering")
+    report_path = project.path / "references/literature_provider_report.json"
+    report_path.write_text(json.dumps({
+        "status": "success_with_items", "partial_provider_failure": True, "external_item_count": 12,
+        "queries": [{"providers": [{"provider": "openalex", "status": "deferred_rate_limit"}]}],
+    }), encoding="utf-8")
+    refresh_project_passport(project.path, event="test_provider_report")
+
+    doctor = doctor_project(project.path)
+    assert doctor["literature_provider_status"] == "success_with_items"
+    finding = next(item for item in doctor["findings"] if item["category"] == "literature_provider")
+    assert finding["severity"] == "warning"
+    assert "partial" in finding["cause"].lower()
+    assert "references/literature_provider_report.json" in finding["affected_artifacts"]
+    assert finding["automatic_or_manual"] == "manual" and finding["next_command"] is None
 
 
 def test_write_set_preflight_rejects_unsafe_declared_prefix(tmp_path: Path) -> None:

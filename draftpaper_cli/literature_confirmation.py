@@ -15,6 +15,8 @@ from .literature_teaching_corpus import (
 )
 from .project_scaffold import _write_json, utc_now
 from .project_state import load_project
+from .literature_transactions import literature_write
+from .state_kernel import atomic_write_text
 
 PACKET_JSON = "literature_confirmation_packet.json"
 PACKET_MARKDOWN = "literature_confirmation_packet.zh-CN.md"
@@ -43,12 +45,18 @@ def _source_types(item: dict[str, Any]) -> list[str]:
     return sorted(value for value in values if value)
 
 
+@literature_write
 def build_literature_confirmation_packet(project: str | Path) -> dict[str, Any]:
     state = load_project(project)
     references = state.path / "references"
     items_payload = _read_json(references / "literature_items.json", [])
     items = items_payload.get("items", []) if isinstance(items_payload, dict) else items_payload
     items = [item for item in items if isinstance(item, dict)] if isinstance(items, list) else []
+    from .literature_membership import literature_membership
+    from .literature_repository import project_registry_items
+
+    current_items = project_registry_items(state.path)
+    membership = literature_membership(state.path, project_id=str(state.metadata.get("project_id") or ""), items=current_items)
     rejection = _read_json(references / "literature_rejection_report.json", {})
     coverage = _read_json(references / "literature_coverage.json", {})
     provider = _read_json(references / "literature_provider_report.json", {})
@@ -138,9 +146,14 @@ def build_literature_confirmation_packet(project: str | Path) -> dict[str, Any]:
         "role_gaps": role_gaps,
         "provider_status": provider,
         "unresolved_task_count": len(unresolved_tasks),
+        "screening_decision_reuse": {
+            "status": membership["admission"]["status"],
+            "receipt_hash": membership["admission"]["receipt_hash"],
+            "reused_candidate_count": len(membership["decisions"]) if membership["admission"]["status"] == "valid" else 0,
+        },
         "review_decisions": {
-            "retain_or_exclude_candidates": "human_required",
-            "role_assignments": "human_required_for_ambiguous_items",
+            "retain_or_exclude_candidates": "agent_decision_human_correction_only",
+            "role_assignments": "agent_proposes_human_correction_only",
             "literature_gaps": "accept_gap_or_add_source",
             "parser_upgrade": "accept_or_decline_for_complex_pdf",
         },
@@ -177,7 +190,14 @@ def build_literature_confirmation_packet(project: str | Path) -> dict[str, Any]:
     ]
     lines.extend(f"| `{key}` | {value} |" for key, value in sorted(source_counts.items()))
     lines.extend(f"| parser:`{key}` | {value} |" for key, value in sorted(routes.items()))
-    lines.extend(["", "## 用户需要一次性确认的内容", "", "1. 保留、排除或暂缓候选文献。", "2. 有歧义文献的写作角色：研究空白、数据来源、方法、评估标准、基线或局限性。", "3. 检索缺口是否接受为真实缺口，还是补充 Zotero、本地 PDF 或新的在线检索。", "4. 复杂 PDF 是否允许在合规且满足限制时调用 MinerU Agent，或改用用户自己的 endpoint。", ""])
+    reused = packet["screening_decision_reuse"]["reused_candidate_count"]
+    lines.extend(["", "## AI 初筛与人工纠正", "",
+                  f"已有有效决定复用 {reused} 篇；AI 完成保留、排除、暂缓及写作角色判断，人工仅纠正有异议的条目，无需逐篇重复判断。",
+                  "缺失或失效的判断由 Agent 补齐或复核；本包生成不会调用模型或自动确认。", "",
+                  "## 用户需要一次性确认的内容", "",
+                  "1. 核查整体文献集合与用途，并仅纠正有异议的 AI 判断。",
+                  "2. 检索缺口是否接受，还是要求 Agent 补充来源。",
+                  "3. 复杂 PDF 的远端解析授权；已有授权不在本包中自动扩大。", ""])
     lines.extend(
         [
             "## 将进入正式教学语料的文献集合",
@@ -206,7 +226,7 @@ def build_literature_confirmation_packet(project: str | Path) -> dict[str, Any]:
     if rejected:
         lines.extend(["## 相关性门禁拒绝的候选", "", *[f"- {item.get('title', '')}：{', '.join(item.get('rejection_codes') or []) or '未通过相关性门禁'}" for item in rejected], ""])
     lines.extend(["## 边界", "", "- Zotero、本地导入和用户手工保留项不会因外部排序被静默删除。", "- 在线 provider 返回成功不等于文献与当前研究主题相关。", "- 解析器产生的 bibliography candidate 需要身份、元数据和引用证据核查后才能进入正文。", ""])
-    (references / PACKET_MARKDOWN).write_text("\n".join(lines), encoding="utf-8")
+    atomic_write_text(references / PACKET_MARKDOWN, "\n".join(lines))
     return {
         "status": packet["status"],
         "project_path": str(state.path),
@@ -220,6 +240,7 @@ def build_literature_confirmation_packet(project: str | Path) -> dict[str, Any]:
     }
 
 
+@literature_write
 def confirm_literature_corpus(project: str | Path, *, packet_hash: str) -> dict[str, Any]:
     """Write a human-confirmation receipt for one exact literature corpus.
 

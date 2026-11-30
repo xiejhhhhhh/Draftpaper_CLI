@@ -4,16 +4,16 @@
 
 from __future__ import annotations
 
-import hashlib
 import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from .metadata import attach_generator_metadata
 from .provenance import DPL_SCHEMAS, dpl_block, generated_by_block
-from .state_kernel import atomic_write_json, atomic_write_text
+from .state_kernel import atomic_write_json, atomic_write_text, read_json_object
 
 
 class ProjectAlreadyExistsError(FileExistsError):
@@ -252,6 +252,15 @@ def create_project(
     project_path = root_path / project_slug
     if project_path.exists() and not overwrite:
         raise ProjectAlreadyExistsError(f"Project already exists: {project_path}")
+    metadata_path = project_path / "project.json"
+    project_id = project_id_override
+    if not project_id and metadata_path.is_file():
+        stored = read_json_object(metadata_path, required_keys=("project_id",))["project_id"]
+        if not isinstance(stored, str) or not stored.strip():
+            raise ValueError("Existing project has no valid identity")
+        project_id = stored
+    # The topic-derived directory name is a lookup hint, not project identity.
+    project_id = project_id or uuid4().hex
 
     project_path.mkdir(parents=True, exist_ok=True)
     for relative in PROJECT_DIRECTORIES:
@@ -272,7 +281,7 @@ def create_project(
             loop_event_schema=DPL_SCHEMAS["loop_event"],
         ),
         "generated_by": generated_by_block(schema_version=DPL_SCHEMAS["project"]),
-        "project_id": str(project_id_override or hashlib.sha256(f"{idea.strip()}\n{field.strip()}".encode("utf-8")).hexdigest()[:8]),
+        "project_id": project_id,
         "project_slug": project_slug,
         "title": idea.strip(),
         "idea": idea.strip(),
@@ -289,7 +298,7 @@ def create_project(
         protected = {"project_id", "stages", "created_at", "updated_at", "project_slug"}
         metadata.update({key: value for key, value in metadata_overrides.items() if key not in protected})
 
-    _write_json(project_path / "project.json", metadata)
+    _write_json(metadata_path, metadata)
     _write_simple_yaml(project_path / "project.yaml", metadata)
     _write_stage_manifests(project_path, metadata)
     _write_idea_note(project_path, metadata)

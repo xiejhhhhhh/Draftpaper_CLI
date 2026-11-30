@@ -9,21 +9,40 @@ import hashlib
 import json
 import os
 import re
-import urllib.error
+import threading
+import time
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .literature_identity import canonical_work_id
+from .literature_default_plan import derive_literature_plan
+from .literature_identity import canonical_work_id, observed_openalex_work_id
+from .literature_metrics import retrieved_citation_fields
+from .literature_openalex import OpenAlexRediscovery, partition_openalex_rediscoveries
 from .paper_fetch_adapter import enrich_with_paper_fetch
-from .literature_providers import aggregate_provider_runs, provider_status_report, search_provider_router
-from .literature_language import tokenize_multilingual
+from .literature_providers import (
+    OpenAlexSearchBackoff,
+    ProviderSearchBackoff,
+    aggregate_provider_runs,
+    provider_failure_status,
+    provider_status_report,
+    search_provider_router,
+)
+from .literature_language import language_codes, tokenize_multilingual
 from .literature_query_contract import build_query_contract, write_query_contract
-from .literature_sources import collect_registered_sources
+from .literature_research_queries import (
+    METHOD, fuse_research_observations, load_research_queries, provider_contract_for_query,
+    ranked_research_observations, research_work_ids, unscoped_candidate,
+)
+from .literature_sources import collect_registered_sources, list_literature_sources
 from .project_state import load_project
-from .references import domain_anchor_terms, domain_title_overlap, has_sufficient_metadata_or_pdf, normalize_reference_items, tokenize_for_relevance, write_reference_outputs
+from .references import (
+    _load_existing_literature_items, domain_anchor_terms, domain_title_overlap, has_sufficient_metadata_or_pdf,
+    normalize_reference_items, tokenize_for_relevance, write_reference_outputs,
+)
 from .project_scaffold import _write_json
 from .zotero_adapter import fetch_zotero_collection_items
 
@@ -34,6 +53,11 @@ def _read_text_if_exists(path: Path, limit: int = 4000) -> str:
     return path.read_text(encoding="utf-8", errors="replace")[:limit]
 
 
+def _target_journal_anchor(value: Any) -> str:
+    journal = " ".join(str(value or "").split())
+    return "" if journal.casefold() == "general academic journal" else journal
+
+
 def build_search_query(project: str | Path, query: str | None = None) -> str:
     if query:
         return query.strip()
@@ -41,7 +65,7 @@ def build_search_query(project: str | Path, query: str | None = None) -> str:
     parts = [
         state.metadata.get("idea", ""),
         state.metadata.get("field", ""),
-        state.metadata.get("target_journal", ""),
+        _target_journal_anchor(state.metadata.get("target_journal")),
     ]
     return " ".join(part for part in parts if part).strip()
 
@@ -70,6 +94,19 @@ def _keywords_from_text(text: str, limit: int = 14) -> str:
 
 def _compact_query(text: str, limit: int = 220) -> str:
     return re.sub(r"\s+", " ", text or "").strip()[:limit].strip()
+
+
+def _join_query_parts(parts: list[str], *, limit: int = 220) -> str:
+    unique: dict[str, str] = {}
+    for part in parts:
+        text = _compact_query(part, limit)
+        if text:
+            unique.setdefault(text.casefold(), text)
+    distinct = [
+        text for key, text in unique.items()
+        if not any(other != key and f" {key} " in f" {other} " for other in unique)
+    ]
+    return _compact_query(" ".join(distinct), limit)
 
 
 def _unique_queries(queries: list[str], limit: int = 5) -> list[str]:
@@ -189,9 +226,28 @@ def _query_entry(
         "primary_terms": idea_terms,
         "secondary_terms": [*(data_terms or []), *(method_terms or [])],
         "combination_level": combination_level,
-        "query": _compact_query(" ".join(part for part in query_parts if part), limit=240),
+        "query": _join_query_parts(query_parts, limit=240),
         "query_components": components,
     }
+
+
+def _default_focus_entries(contract: dict[str, Any]) -> list[dict[str, Any]]:
+    focus = contract.get("default_topic_focus")
+    if not focus:
+        return []
+    subject, task = focus["subject"], focus["task"]
+    choices = [("zh_task", [subject[0], task[0]])]
+    if focus["method_groups"]:
+        choices.append(("zh_method", [subject[0], focus["method_groups"][0][0]]))
+    if len(subject) > 1:
+        english_task = next((value for value in task if language_codes(value) == ["en"]), "")
+        if english_task:
+            choices.append(("en_task", [subject[1], english_task]))
+    return [
+        _query_entry(query_id=f"default_focus_{name}", context="introduction", discipline="",
+                     idea_terms=terms, combination_level="topic_focus")
+        for name, terms in choices
+    ]
 
 
 def _method_phrases(method_text: str) -> list[str]:
@@ -243,7 +299,7 @@ def _topic_method_terms(idea: str, discipline: str) -> list[str]:
     for marker, term in patterns:
         if marker in blob:
             terms.append(term)
-    if not terms:
+    if not terms and "zh-CN" not in language_codes(idea):
         terms.extend(["reproducible statistical analysis", "held-out validation and uncertainty"])
     return _unique_terms(terms, limit=5)
 
@@ -368,7 +424,7 @@ def _topic_data_terms(idea: str, discipline: str, extracted: str) -> list[str]:
     for marker, term in candidates:
         if marker in blob:
             terms.append(term)
-    if not terms:
+    if not terms and "zh-CN" not in language_codes(idea):
         terms.append("dataset provenance sample construction missingness")
     return _unique_terms(terms, limit=5)
 
@@ -381,14 +437,15 @@ def _domain_anchor(project_text: str, field: str, target_journal: str) -> str:
 def build_context_search_queries(project: str | Path, query: str | None = None) -> dict[str, Any]:
     state = load_project(project)
     idea_query = query or build_search_query(project)
-    idea_terms = _idea_phrases(str(state.metadata.get("idea", "")), limit=5)
+    idea = str(state.metadata.get("idea", ""))
+    idea_terms = [_compact_query(idea, limit=160)] if "zh-CN" in language_codes(idea) else _idea_phrases(idea, limit=5)
     if query:
         idea_terms = _unique_terms([*_idea_phrases(query, limit=3), *idea_terms], limit=5)
     if not idea_terms:
-        idea_terms = _split_semicolon_terms(str(state.metadata.get("idea", "")), limit=3)
+        idea_terms = _split_semicolon_terms(idea, limit=3)
     field = str(state.metadata.get("field", ""))
-    target_journal = str(state.metadata.get("target_journal", ""))
-    discipline = _discipline_anchor(str(state.metadata.get("idea", "")), field)
+    target_journal = _target_journal_anchor(state.metadata.get("target_journal"))
+    discipline = _discipline_anchor(idea, field)
     data_text = " ".join([
         _read_text_if_exists(state.path / "data" / "data_inventory.json"),
         _read_text_if_exists(state.path / "data" / "data_feasibility_report.json"),
@@ -404,7 +461,7 @@ def build_context_search_queries(project: str | Path, query: str | None = None) 
     objective_method_terms = _objective_contract_terms(objective, key="required_method")
     data_terms = _data_terms(data_text)
     data_term_list = _unique_terms(
-        [*objective_data_terms, *_topic_data_terms(str(state.metadata.get("idea", "")), discipline, data_terms)],
+        [*objective_data_terms, *_topic_data_terms(idea, discipline, data_terms)],
         limit=6,
     )
     if objective_method_terms:
@@ -414,27 +471,29 @@ def build_context_search_queries(project: str | Path, query: str | None = None) 
         method_term_list = (
             _method_phrases_from_requirements(method_requirements_text)
             or _method_phrases(method_text)
-            or _topic_method_terms(str(state.metadata.get("idea", "")), discipline)
+            or _topic_method_terms(idea, discipline)
         )
     plan: list[dict[str, Any]] = []
-    plan.append(_query_entry(
-        query_id="all_idea_data_method_01",
-        context="introduction",
-        discipline=discipline,
-        idea_terms=idea_terms[:2] or [idea_query],
-        data_terms=data_term_list[:1],
-        method_terms=method_term_list[:1],
-        combination_level="all",
-    ))
-    plan.append(_query_entry(
-        query_id="target_journal_anchor_01",
-        context="target_journal_anchor",
-        discipline=discipline,
-        idea_terms=idea_terms[:2] or [idea_query],
-        method_terms=method_term_list[:1],
-        target_journal=target_journal,
-        combination_level="all",
-    ))
+    if data_term_list or method_term_list:
+        plan.append(_query_entry(
+            query_id="all_idea_data_method_01",
+            context="introduction",
+            discipline=discipline,
+            idea_terms=idea_terms[:2] or [idea_query],
+            data_terms=data_term_list[:1],
+            method_terms=method_term_list[:1],
+            combination_level="all",
+        ))
+    if target_journal:
+        plan.append(_query_entry(
+            query_id="target_journal_anchor_01",
+            context="target_journal_anchor",
+            discipline=discipline,
+            idea_terms=idea_terms[:2] or [idea_query],
+            method_terms=method_term_list[:1],
+            target_journal=target_journal,
+            combination_level="all",
+        ))
     for index, term in enumerate(data_term_list[:5], start=1):
         plan.append(_query_entry(
             query_id=f"data_pairwise_{index:02d}",
@@ -453,31 +512,17 @@ def build_context_search_queries(project: str | Path, query: str | None = None) 
             method_terms=[term],
             combination_level="pairwise",
         ))
-    plan.extend([
-        _query_entry(
-            query_id="introduction_single_idea_01",
-            context="introduction",
-            discipline=discipline,
-            idea_terms=idea_terms[:2] or [idea_query],
-            combination_level="single_fallback",
-        ),
-        _query_entry(
-            query_id="data_single_01",
-            context="data",
-            discipline=discipline,
-            idea_terms=idea_terms[:1] or [idea_query],
-            data_terms=data_term_list[:1],
-            combination_level="single_fallback",
-        ),
-        _query_entry(
-            query_id="methods_single_01",
-            context="methods",
-            discipline=discipline,
-            idea_terms=idea_terms[:1] or [idea_query],
-            method_terms=method_term_list[:1],
-            combination_level="single_fallback",
-        ),
-    ])
+    plan.append(_query_entry(
+        query_id="introduction_single_idea_01",
+        context="introduction",
+        discipline=discipline,
+        idea_terms=idea_terms[:2] or [idea_query],
+        combination_level="single_fallback",
+    ))
+    unique_plan: dict[str, dict[str, Any]] = {}
+    for entry in plan:
+        unique_plan.setdefault(entry["query"].casefold(), entry)
+    plan = list(unique_plan.values())
     data_queries = _unique_queries([entry["query"] for entry in plan if entry["context"] == "data"], limit=6)
     method_queries = _unique_queries([entry["query"] for entry in plan if entry["context"] == "methods"], limit=6)
     introduction_queries = _unique_queries([entry["query"] for entry in plan if entry["context"] == "introduction"], limit=4)
@@ -498,7 +543,7 @@ def _get_json(url: str, params: dict[str, Any], headers: dict[str, str] | None =
         return json.loads(response.read().decode("utf-8"))
 
 
-def search_semantic_scholar(query: str, limit: int = 30) -> list[dict[str, Any]]:
+def search_semantic_scholar(query: str, limit: int = 30, *, raw_observations: bool = False) -> list[dict[str, Any]]:
     if not query:
         return []
     fields = ",".join([
@@ -535,11 +580,11 @@ def search_semantic_scholar(query: str, limit: int = 30) -> list[dict[str, Any]]
             "url": paper.get("url", ""),
             "abstract": paper.get("abstract") or "",
             "publication": publication_venue.get("name") or paper.get("venue", ""),
-            "citation_count": paper.get("citationCount") or 0,
+            **retrieved_citation_fields(paper.get("citationCount"), "semantic_scholar", "citationCount"),
             "pdf_url": open_access_pdf.get("url", "") if isinstance(open_access_pdf, dict) else "",
             "source": "semantic_scholar",
         })
-    return normalize_reference_items(items)
+    return items if raw_observations else normalize_reference_items(items)
 
 
 def _query_tokens(query: str, limit: int = 6) -> list[str]:
@@ -557,19 +602,36 @@ def _query_tokens(query: str, limit: int = 6) -> list[str]:
     return tokens
 
 
-def search_arxiv(query: str, limit: int = 30) -> list[dict[str, Any]]:
-    tokens = _query_tokens(query)
-    if not tokens:
+_ARXIV_LOCK = threading.Lock()
+_LAST_ARXIV_REQUEST = 0.0
+_ARXIV_ABS_PATH = re.compile(r"/abs/(?P<work>(?:\d{4}\.\d{4,5}|[a-z.-]+/\d{7}))(?P<version>v[1-9][0-9]*)?", re.IGNORECASE)
+
+
+def _arxiv_feed(params: str) -> ET.Element:
+    global _LAST_ARXIV_REQUEST
+    with _ARXIV_LOCK:
+        wait = _LAST_ARXIV_REQUEST + 3.0 - time.monotonic()
+        if wait > 0:
+            time.sleep(wait)
+        _LAST_ARXIV_REQUEST = time.monotonic()
+        with urllib.request.urlopen(f"https://export.arxiv.org/api/query?{params}", timeout=12) as response:
+            return ET.fromstring(response.read().decode("utf-8"))
+
+
+def search_arxiv(
+    query: str, limit: int = 30, *, raw_observations: bool = False, concept_search: str = "",
+) -> list[dict[str, Any]]:
+    expression = concept_search or " AND ".join(f"all:{token}" for token in _query_tokens(query)[:5])
+    if not expression:
         return []
     params = urllib.parse.urlencode({
-        "search_query": " AND ".join(f"all:{token}" for token in tokens[:5]),
+        "search_query": expression,
         "start": 0,
         "max_results": min(limit, 20),
         "sortBy": "relevance",
         "sortOrder": "descending",
     })
-    with urllib.request.urlopen(f"https://export.arxiv.org/api/query?{params}", timeout=12) as response:
-        root = ET.fromstring(response.read().decode("utf-8"))
+    root = _arxiv_feed(params)
 
     ns = {"atom": "http://www.w3.org/2005/Atom"}
     items = []
@@ -578,6 +640,8 @@ def search_arxiv(query: str, limit: int = 30) -> list[dict[str, Any]]:
         summary = " ".join((entry.findtext("atom:summary", default="", namespaces=ns) or "").split())
         published = entry.findtext("atom:published", default="", namespaces=ns) or ""
         url = entry.findtext("atom:id", default="", namespaces=ns) or ""
+        identifier_url = urllib.parse.urlsplit(url)
+        identifier = _ARXIV_ABS_PATH.fullmatch(identifier_url.path) if identifier_url.hostname in {"arxiv.org", "export.arxiv.org"} else None
         authors = [
             (author.findtext("atom:name", default="", namespaces=ns) or "").strip()
             for author in entry.findall("atom:author", ns)
@@ -587,16 +651,18 @@ def search_arxiv(query: str, limit: int = 30) -> list[dict[str, Any]]:
             "authors": [author for author in authors if author],
             "year": published[:4],
             "doi": "",
+            "arxiv_id": identifier["work"].lower() if identifier else "",
+            "arxiv_version": (identifier["version"] or "") if identifier else "",
             "url": url,
             "abstract": summary,
             "publication": "arXiv",
-            "citation_count": 0,
+            **retrieved_citation_fields(None, "arxiv", ""),
             "source": "arxiv",
         })
-    return normalize_reference_items(items)
+    return items if raw_observations else normalize_reference_items(items)
 
 
-def search_crossref(query: str, limit: int = 30) -> list[dict[str, Any]]:
+def search_crossref(query: str, limit: int = 30, *, raw_observations: bool = False) -> list[dict[str, Any]]:
     if not query:
         return []
     payload = _get_json(
@@ -604,7 +670,7 @@ def search_crossref(query: str, limit: int = 30) -> list[dict[str, Any]]:
         {
             "query.bibliographic": query,
             "rows": min(limit, 20),
-            "select": "DOI,title,author,container-title,published-print,published-online,issued,URL,is-referenced-by-count,abstract,volume,issue,page,article-number,publisher",
+            "select": "DOI,title,author,container-title,published-print,published-online,issued,URL,is-referenced-by-count,abstract,volume,issue,page,article-number,publisher,type",
         },
         headers={"User-Agent": "Draftpaper-loop local workflow (mailto:local@example.com)"},
     )
@@ -631,17 +697,18 @@ def search_crossref(query: str, limit: int = 30) -> list[dict[str, Any]]:
             "url": work.get("URL", ""),
             "abstract": " ".join(abstract.split()),
             "publication": " ".join((work.get("container-title") or [""])[0].split()),
+            "document_type": str(work.get("type") or ""),
             "volume": str(work.get("volume") or ""),
             "issue": str(work.get("issue") or ""),
             "pages_or_article_number": str(work.get("page") or work.get("article-number") or ""),
             "publisher": str(work.get("publisher") or ""),
-            "citation_count": work.get("is-referenced-by-count") or 0,
+            **retrieved_citation_fields(work.get("is-referenced-by-count"), "crossref", "is-referenced-by-count"),
             "source": "crossref",
         })
-    return normalize_reference_items(items)
+    return items if raw_observations else normalize_reference_items(items)
 
 
-def search_serpapi(query: str, limit: int = 30) -> list[dict[str, Any]]:
+def search_serpapi(query: str, limit: int = 30, *, raw_observations: bool = False) -> list[dict[str, Any]]:
     api_key = os.getenv("SERPAPI_API_KEY")
     if not api_key or not query:
         return []
@@ -661,10 +728,10 @@ def search_serpapi(query: str, limit: int = 30) -> list[dict[str, Any]]:
             "url": paper.get("link", ""),
             "abstract": paper.get("snippet", ""),
             "publication": publication_info.get("summary", ""),
-            "citation_count": int((paper.get("inline_links") or {}).get("cited_by", {}).get("total", 0) or 0),
+            **retrieved_citation_fields(((paper.get("inline_links") or {}).get("cited_by") or {}).get("total"), "google_scholar_serpapi", "inline_links.cited_by.total"),
             "source": "google_scholar_serpapi",
         })
-    return normalize_reference_items(items)
+    return items if raw_observations else normalize_reference_items(items)
 
 
 def dedupe_items(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -679,13 +746,9 @@ class LiteratureSearchItems(list[dict[str, Any]]):
         self.provider_outcome = provider_outcome
 
 
-def _provider_failure_status(exc: Exception) -> str:
-    if isinstance(exc, urllib.error.HTTPError):
-        if exc.code in {401, 403}:
-            return "auth_required"
-        if exc.code == 429:
-            return "rate_limited"
-    return "provider_error"
+@dataclass
+class _GroupedArxivRetryBudget:
+    remaining: int = 2
 
 
 def _provider_search_outcome(
@@ -694,18 +757,31 @@ def _provider_search_outcome(
     query: str,
     *,
     limit: int,
+    raw_observations: bool = False,
+    concept_search: str = "",
+    backoff: ProviderSearchBackoff | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     if provider_name == "serpapi" and not os.getenv("SERPAPI_API_KEY"):
         return [], {"provider": provider_name, "status": "auth_required", "item_count": 0, "reason_code": "api_key_missing"}
+    if backoff is not None and (trace := backoff.deferred_trace(provider_name)) is not None:
+        return [], {"provider": provider_name, "status": "deferred_rate_limit", "item_count": 0, **trace}
     try:
-        items = list(provider(query, limit=limit))
+        options: dict[str, Any] = {"raw_observations": True} if raw_observations else {}
+        if concept_search:
+            options["concept_search"] = concept_search
+        items = list(provider(query, limit=limit, **options))
     except Exception as exc:
-        status = _provider_failure_status(exc)
+        status = provider_failure_status(exc, other="provider_error")
+        limit_trace: dict[str, Any] = {}
+        if status == "rate_limited":
+            limit_state = backoff if backoff is not None else ProviderSearchBackoff()
+            limit_trace = limit_state.observe_limit(provider_name, exc)
         return [], {
             "provider": provider_name,
             "status": status,
             "item_count": 0,
             "reason_code": type(exc).__name__,
+            **limit_trace,
         }
     return items, {
         "provider": provider_name,
@@ -721,18 +797,24 @@ def _aggregate_provider_status(provider_rows: list[dict[str, Any]], *, item_coun
     statuses = {str(row.get("status") or "") for row in provider_rows}
     if "provider_error" in statuses:
         return "provider_error"
-    if "rate_limited" in statuses:
+    if statuses & {"rate_limited", "deferred_rate_limit"}:
         return "rate_limited"
+    if "timeout" in statuses:
+        return "timeout"
     non_auth = statuses - {"auth_required", ""}
     if not non_auth and "auth_required" in statuses:
         return "auth_required"
     return "success_empty"
 
 
-def search_free_literature_with_outcome(query: str, limit: int = 30) -> dict[str, Any]:
+def search_free_literature_with_outcome(
+    query: str, limit: int = 30, *, grouped: bool = False, arxiv_expression: str = "",
+    arxiv_retry_budget: _GroupedArxivRetryBudget | None = None,
+    provider_backoffs: dict[str, ProviderSearchBackoff] | None = None,
+) -> dict[str, Any]:
     results: list[dict[str, Any]] = []
     provider_rows: list[dict[str, Any]] = []
-    provider_limit = min(30, max(6, limit * 3))
+    provider_limit = min(20, max(1, limit)) if grouped else min(30, max(6, limit * 3))
     providers = (
         ("semantic_scholar", search_semantic_scholar),
         ("arxiv", search_arxiv),
@@ -740,25 +822,46 @@ def search_free_literature_with_outcome(query: str, limit: int = 30) -> dict[str
         ("serpapi", search_serpapi),
     )
     for provider_name, provider in providers:
+        expression = arxiv_expression if grouped and provider_name == "arxiv" else ""
+        backoff = provider_backoffs.setdefault(provider_name, ProviderSearchBackoff()) if provider_backoffs is not None else None
         provider_items, provider_row = _provider_search_outcome(
             provider_name,
             provider,
             query,
             limit=provider_limit,
+            raw_observations=grouped,
+            concept_search=expression,
+            backoff=backoff,
         )
+        if (grouped and provider_name == "arxiv" and provider_row["status"] == "timeout"
+                and arxiv_retry_budget is not None and arxiv_retry_budget.remaining > 0):
+            arxiv_retry_budget.remaining -= 1
+            initial = provider_row
+            provider_items, provider_row = _provider_search_outcome(
+                provider_name, provider, query, limit=provider_limit, raw_observations=True, concept_search=expression,
+                backoff=backoff,
+            )
+            provider_row["attempts"] = [initial, dict(provider_row)]
+        if grouped:
+            provider_items = [{**item, "source_provider": provider_name} for item in provider_items[:provider_limit]]
+            provider_row.update(query_variant="declared_concepts" if expression else "declared_query",
+                                **({"query_expression": expression} if expression else {}),
+                                ranked_work_ids=research_work_ids(provider_items),
+                                ranked_observations=ranked_research_observations(provider_items))
         results.extend(provider_items)
         provider_rows.append(provider_row)
-    results = dedupe_items(results)
-    results.sort(
-        key=lambda item: (
-            _title_query_similarity(str(item.get("title") or ""), query),
-            bool(item.get("doi")),
-            bool(item.get("abstract")),
-            int(item.get("citation_count") or 0),
-        ),
-        reverse=True,
-    )
-    results = results[:limit]
+    if not grouped:
+        results = dedupe_items(results)
+        results.sort(
+            key=lambda item: (
+                _title_query_similarity(str(item.get("title") or ""), query),
+                bool(item.get("doi")),
+                bool(item.get("abstract")),
+                int(item.get("citation_count") or 0),
+            ),
+            reverse=True,
+        )
+        results = results[:limit]
     return {
         "schema_version": "dpl.literature_provider_outcome.v1",
         "status": _aggregate_provider_status(provider_rows, item_count=len(results)),
@@ -769,8 +872,15 @@ def search_free_literature_with_outcome(query: str, limit: int = 30) -> dict[str
     }
 
 
-def search_free_literature(query: str, limit: int = 30) -> list[dict[str, Any]]:
-    outcome = search_free_literature_with_outcome(query, limit=limit)
+def search_free_literature(
+    query: str, limit: int = 30, *, grouped: bool = False, arxiv_expression: str = "",
+    arxiv_retry_budget: _GroupedArxivRetryBudget | None = None,
+    provider_backoffs: dict[str, ProviderSearchBackoff] | None = None,
+) -> list[dict[str, Any]]:
+    outcome = search_free_literature_with_outcome(
+        query, limit=limit, grouped=grouped, arxiv_expression=arxiv_expression, arxiv_retry_budget=arxiv_retry_budget,
+        provider_backoffs=provider_backoffs,
+    )
     return LiteratureSearchItems(list(outcome["items"]), outcome)
 
 
@@ -788,6 +898,38 @@ def _query_provider_outcome(items: list[dict[str, Any]], *, query: str, context:
         }
     row["context"] = context
     return row
+
+
+def _with_routed_provider_outcome(
+    row: dict[str, Any], specialized: dict[str, Any], *, item_count: int,
+) -> dict[str, Any]:
+    failures = ("rate_limited", "timeout", "auth_required", "credential_missing", "provider_error", "degraded")
+    providers = [*row["providers"], *(specialized.get("provider_status") or [])]
+    incomplete = {provider.get("status") for provider in providers
+                  if provider.get("reason_code") != "api_key_missing"}
+    if "deferred_rate_limit" in incomplete:
+        incomplete.add("rate_limited")
+    status = ("success_with_items" if item_count else
+              next((name for name in failures if name in incomplete), row["status"]))
+    return {**row, "status": status, "providers": providers, "item_count": item_count,
+            "partial_provider_failure": bool(incomplete.intersection(failures))}
+
+
+def _research_query_outcome(
+    row: dict[str, Any], found: list[dict[str, Any]], query: dict[str, Any], specialized: dict[str, Any],
+) -> dict[str, Any]:
+    work_ids = research_work_ids(found)
+    return {**_with_routed_provider_outcome(row, specialized, item_count=len(work_ids)),
+            "query_id": query["query_id"], "group": query["group"], "purpose": query["purpose"],
+            "source_mode": "topic_discovery", "candidate_work_ids": work_ids,
+            **({"discovery_anchor_groups": query["discovery_anchor_groups"]} if "discovery_anchor_groups" in query else {}),
+            **({"evidence_anchor_groups": query["evidence_anchor_groups"]} if "evidence_anchor_groups" in query else {}),
+            "candidate_order": "concept_coverage_task_context_and_provider_rank",
+            "candidate_observations": [
+                {"work_id": work_id, "title": item.get("title") or "", "document_type": item.get("document_type") or "",
+                 "provider_observation_conflict": bool(item.get("provider_observation_conflict"))}
+                for item in found if (work_id := canonical_work_id(item))
+            ]}
 
 
 def _normalized_title(text: str) -> str:
@@ -833,10 +975,12 @@ def _count_metadata_ready(items: list[dict[str, Any]]) -> int:
 
 
 def _fallback_query_plan(search_queries: dict[str, Any]) -> list[dict[str, Any]]:
-    plan = search_queries.get("query_plan") if isinstance(search_queries.get("query_plan"), list) else []
+    plan_value = search_queries.get("query_plan")
+    plan = plan_value if isinstance(plan_value, list) else []
     discipline = ""
     idea = ""
-    contract = search_queries.get("query_contract") if isinstance(search_queries.get("query_contract"), dict) else {}
+    contract_value = search_queries.get("query_contract")
+    contract = contract_value if isinstance(contract_value, dict) else {}
     anchors = [str(value).strip() for value in contract.get("must_preserve_terms") or [] if str(value).strip()]
     data_terms: list[str] = []
     method_terms: list[str] = []
@@ -844,8 +988,10 @@ def _fallback_query_plan(search_queries: dict[str, Any]) -> list[dict[str, Any]]
         if not isinstance(entry, dict):
             continue
         discipline = discipline or str(entry.get("discipline_anchor") or "")
-        components = entry.get("query_components") if isinstance(entry.get("query_components"), dict) else {}
-        idea_terms = components.get("idea") if isinstance(components.get("idea"), list) else []
+        components_value = entry.get("query_components")
+        components = components_value if isinstance(components_value, dict) else {}
+        idea_value = components.get("idea")
+        idea_terms = idea_value if isinstance(idea_value, list) else []
         if idea_terms and not idea:
             idea = str(idea_terms[0])
         for value in components.get("data") or []:
@@ -856,18 +1002,17 @@ def _fallback_query_plan(search_queries: dict[str, Any]) -> list[dict[str, Any]]
                 method_terms.append(str(value))
     if not idea and anchors:
         idea = anchors[0]
-    if not discipline:
-        discipline = "scholarly research"
-    topic_anchor = " ".join([discipline, idea, *anchors[:2]]).strip()
+    subject = str(contract.get("original_query") or idea)
+    topic_anchor = _join_query_parts([discipline, subject, *anchors[:2]])
     candidates = [
-        ("introduction_fallback_topic_01", "introduction", "topic_preserving_fallback", f"{topic_anchor}".strip()),
-        ("data_fallback_topic_01", "data", "topic_preserving_fallback", f"{topic_anchor} {(data_terms or ['data provenance sample construction'])[0]}".strip()),
-        ("methods_fallback_topic_01", "methods", "topic_preserving_fallback", f"{topic_anchor} {(method_terms or ['reproducible statistical analysis'])[0]}".strip()),
+        ("introduction_fallback_topic_01", "introduction", "topic_preserving_fallback", topic_anchor),
     ]
-    if len(data_terms) > 1:
-        candidates.append(("data_fallback_broad_02", "data", "single_fallback", f"{discipline} {data_terms[1]}".strip()))
-    if len(method_terms) > 1:
-        candidates.append(("methods_fallback_broad_02", "methods", "single_fallback", f"{discipline} {method_terms[1]}".strip()))
+    if "zh-CN" in language_codes(subject):
+        candidates.append(("introduction_fallback_subject_01", "introduction", "topic_preserving_fallback", subject))
+    for context, values in (("data", data_terms), ("methods", method_terms)):
+        for index, value in enumerate(values[:2], start=1):
+            candidates.append((f"{context}_fallback_topic_{index:02d}", context, "topic_preserving_fallback",
+                               _join_query_parts([discipline, subject, *anchors[:2], value])))
     if "high-energy" in discipline.lower() or "x-ray" in discipline.lower():
         candidates.extend([
             ("methods_fallback_astronomy_01", "methods", "topic_preserving_fallback", f"{topic_anchor} astronomical time series classification machine learning"),
@@ -884,7 +1029,7 @@ def _fallback_query_plan(search_queries: dict[str, Any]) -> list[dict[str, Any]]
             "combination_level": level,
             "discipline_anchor": discipline,
             "query": _compact_query(query, limit=220),
-            "query_components": {"discipline": [discipline], "idea": [idea] if idea else [], "data": [], "methods": [], "target_journal": []},
+            "query_components": {"discipline": [discipline] if discipline else [], "idea": [subject] if subject else [], "data": [], "methods": [], "target_journal": []},
         }
         for query_id, context, level, query in candidates
         if query.strip()
@@ -911,7 +1056,8 @@ def _sha256_file(path: Path) -> str:
 def _load_verified_lineage_reference_seeds(project: str | Path) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Load topic-relevant parent references without activating parent workflow state."""
     state = load_project(project)
-    lineage = state.metadata.get("lineage") if isinstance(state.metadata.get("lineage"), dict) else {}
+    lineage_value = state.metadata.get("lineage")
+    lineage = lineage_value if isinstance(lineage_value, dict) else {}
     report: dict[str, Any] = {
         "status": "not_available",
         "source": _LINEAGE_REFERENCE_PATH,
@@ -1035,18 +1181,67 @@ def search_literature_for_project(
     enrich_code_sources: bool = True,
     enrich_code_sources_online: bool = False,
     fetch_policy_mode: str | None = None,
+    research_query_plan: str | None = None,
 ) -> dict[str, Any]:
-    final_query = build_search_query(project, query)
-    search_queries = build_context_search_queries(project, query)
     state = load_project(project)
-    query_contract = build_query_contract(project, query)
+    online_enabled = limit > 0 and (
+        (not from_json and not zotero_collection) if include_online is None else include_online
+    )
+    planning = None
+    research_queries = None
+    verified_lineage = None
+    if research_query_plan is not None:
+        if query is not None or include_online is not True or limit <= 0:
+            raise ValueError("A research query plan requires --include-online, a positive limit, and no separate --query")
+        research_queries = load_research_queries(state.path, research_query_plan)
+    elif query is None:
+        planning = derive_literature_plan(state.path, state.metadata)
+        if online_enabled and not planning["queries"]:
+            if not (from_json or zotero_collection or list_literature_sources(project)["sources"]):
+                verified_lineage = _load_verified_lineage_reference_seeds(project)
+                if not verified_lineage[0]:
+                    return {
+                        "status": "scope_review_required",
+                        "literature_plan": planning,
+                        "issues": [{"code": "unclear_primary_evidence_scope", "message": planning["clarification_zh"]}],
+                        "item_count": 0,
+                    }
+            online_enabled = False
+    zotero_items: list[dict[str, Any]] = []
+    zotero_manifest: dict[str, Any] | None = None
+    minimum = max(0, min(zotero_min_items, limit))
+    scoped_zotero_supplement = False
+    if zotero_collection:
+        zotero_items, zotero_manifest = fetch_zotero_collection_items(
+            zotero_collection, limit=max(limit, zotero_min_items), context=zotero_context,
+        )
+        scoped_zotero_supplement = bool(
+            planning and planning["queries"] and include_online is None and zotero_supplement and len(zotero_items) < minimum
+        )
+        if scoped_zotero_supplement:
+            online_enabled = True
+    if planning and online_enabled:
+        research_queries = planning["queries"]
+    final_query = build_search_query(project, query)
+    if research_queries is not None:
+        search_queries: dict[str, Any] = {"idea": final_query, "query_plan": [
+            {**row, "context": "methods" if row["purpose"] == METHOD else "introduction", "combination_level": "research_scope"}
+            for row in research_queries
+        ]}
+    else:
+        search_queries = build_context_search_queries(project, query)
+    query_contract = build_query_contract(project, query, include_default_focus=research_queries is None)
+    if research_queries is not None:
+        query_contract["research_queries"] = research_queries
+    if planning is not None:
+        query_contract["literature_plan"] = planning
     query_contract_path = write_query_contract(project, query_contract)
     search_queries["query_contract"] = query_contract
     search_queries["query_contract_path"] = query_contract_path
-    zotero_manifest: dict[str, Any] | None = None
     items: list[dict[str, Any]] = []
     source_collection_report: dict[str, Any] = {"status": "not_loaded", "item_count": 0, "source_reports": []}
     provider_queries: list[dict[str, Any]] = []
+    legacy_backoffs: dict[str, ProviderSearchBackoff] = {}
     # User-curated JSON, Zotero, registered local sources, and online providers
     # are independent origins.  They may be combined; reconciliation preserves
     # each origin instead of forcing the caller into a single source mode.
@@ -1064,21 +1259,17 @@ def search_literature_for_project(
             copied.setdefault("selection_policy", "user_curated_preserve")
             copied.setdefault("retained", True)
             items.append(copied)
-        if isinstance(payload, dict) and isinstance(payload.get("search_queries"), dict):
+        if research_queries is None and isinstance(payload, dict) and isinstance(payload.get("search_queries"), dict):
             search_queries.update({str(key): value for key, value in payload["search_queries"].items()})
-    if zotero_collection:
-        zotero_items, zotero_manifest = fetch_zotero_collection_items(
-            zotero_collection,
-            limit=max(limit, zotero_min_items),
-            context=zotero_context,
-        )
+    if zotero_manifest is not None:
         items.extend(zotero_items)
         search_queries["zotero_collection"] = zotero_manifest.get("matched_collection") or zotero_collection
         search_queries["zotero_context"] = zotero_context
-        minimum = max(0, min(zotero_min_items, limit))
-        if zotero_supplement and len(items) < minimum:
+        if query is not None and include_online is not False and zotero_supplement and len(items) < minimum:
             needed = minimum - len(items)
-            supplemental = search_free_literature(final_query, limit=max(needed * 2, needed))
+            supplemental = search_free_literature(
+                final_query, limit=max(needed * 2, needed), provider_backoffs=legacy_backoffs,
+            )
             provider_queries.append(_query_provider_outcome(supplemental, query=final_query, context="zotero_supplement"))
             existing_keys = {
                 (str(item.get("doi") or "") or re.sub(r"[^a-z0-9]+", " ", str(item.get("title") or "").lower()).strip()).lower()
@@ -1105,16 +1296,26 @@ def search_literature_for_project(
             zotero_manifest["supplemental_item_count"] = 0
     local_items, source_collection_report = collect_registered_sources(project)
     items.extend(local_items)
+    items = [unscoped_candidate(item) for item in items]
     search_queries["local_source_collection"] = source_collection_report
     search_queries["provider_router"] = provider_status_report()
-    online_enabled = (not from_json and not zotero_collection) if include_online is None else bool(include_online)
     specialized_enabled = bool(
         online_enabled
         and os.getenv("DRAFTPAPER_DISABLE_SPECIALIZED_PROVIDERS", "").strip().lower() not in {"1", "true", "yes"}
     )
     specialized_queries: set[str] = set()
     if online_enabled:
-        query_plan = search_queries.get("query_plan") if isinstance(search_queries.get("query_plan"), list) else []
+        arxiv_retry_budget = _GroupedArxivRetryBudget() if research_queries is not None else None
+        openalex_backoff = OpenAlexSearchBackoff()
+        datacite_backoff = ProviderSearchBackoff() if research_queries is not None else None
+        planned = search_queries.get("query_plan")
+        query_plan = planned if isinstance(planned, list) else []
+        focused = _default_focus_entries(query_contract) if not (from_json or zotero_collection) else []
+        if focused:
+            seen: dict[str, dict[str, Any]] = {}
+            for entry in [*focused, *query_plan]:
+                seen.setdefault(entry["query"].casefold(), entry)
+            query_plan = search_queries["query_plan"] = list(seen.values())
         if query_plan:
             iterable_queries = [
                 (
@@ -1140,16 +1341,49 @@ def search_literature_for_project(
                     per_query_limit = min(limit, 8)
                 if context == "target_journal_anchor":
                     per_query_limit = min(limit, 2)
-                context_items = search_free_literature(context_query, limit=per_query_limit)
+                if research_queries is not None:
+                    per_query_limit = min(limit, 10 if plan_entry["purpose"] == METHOD else 20)
+                routed_contract = (provider_contract_for_query(query_contract, plan_entry)
+                                   if research_queries is not None else query_contract)
+                focused_query = combination_level == "topic_focus" and "default_topic_focus" in query_contract
+                if focused_query:
+                    routed_contract = {**query_contract, "languages": language_codes(context_query)}
+                if research_queries is not None:
+                    context_items = search_free_literature(
+                        context_query, limit=per_query_limit, grouped=True,
+                        arxiv_expression=routed_contract["research_provider_query"]["arxiv_expression"],
+                        arxiv_retry_budget=arxiv_retry_budget,
+                        provider_backoffs=legacy_backoffs,
+                    )
+                else:
+                    context_items = search_free_literature(
+                        context_query, limit=per_query_limit, provider_backoffs=legacy_backoffs,
+                    )
+                free_report = _query_provider_outcome(context_items, query=context_query, context=context)
+                provider_report: dict[str, Any] = {}
                 if specialized_enabled and context_query.lower() not in specialized_queries:
-                    specialized_items, provider_report = search_provider_router(context_query, limit=per_query_limit, query_contract=query_contract)
+                    specialized_items, provider_report = search_provider_router(
+                        context_query, limit=per_query_limit, query_contract=routed_contract,
+                        openalex_backoff=openalex_backoff, datacite_backoff=datacite_backoff,
+                    )
                     for specialized_item in specialized_items:
                         specialized_item["search_context"] = context
                         specialized_item["search_query"] = context_query
                     context_items.extend(specialized_items)
-                    search_queries.setdefault("provider_router_runs", []).append(provider_report)
+                    if research_queries is None:
+                        search_queries.setdefault("provider_router_runs", []).append(provider_report)
                     specialized_queries.add(context_query.lower())
-                provider_queries.append(_query_provider_outcome(context_items, query=context_query, context=context))
+                if research_queries is not None:
+                    context_items = fuse_research_observations(context_items, plan_entry)
+                    provider_queries.append(_research_query_outcome(free_report, context_items, plan_entry, provider_report))
+                else:
+                    outcome = _with_routed_provider_outcome(
+                        free_report, provider_report, item_count=len(context_items),
+                    )
+                    if focused_query:
+                        outcome.update(query_id=plan_entry["query_id"], query_origin="default_cjk_subject_task")
+                    provider_queries.append(outcome)
+                    context_items = [unscoped_candidate(item) for item in context_items]
                 identity = plan_entry.get("canonical_identity") if isinstance(plan_entry.get("canonical_identity"), dict) else {}
                 if identity:
                     context_items = _canonical_candidates(context_items, identity)
@@ -1177,7 +1411,7 @@ def search_literature_for_project(
                 items.extend(context_items)
         if canonical_resolution:
             search_queries["canonical_resolution"] = canonical_resolution
-        if _count_metadata_ready(items) < min(12, limit):
+        if research_queries is None and _count_metadata_ready(items) < min(12, limit):
             fallback_entries = _fallback_query_plan(search_queries)
             existing_queries = {str(entry[1]).strip().lower() for entry in iterable_queries}
             for plan_entry in fallback_entries:
@@ -1186,16 +1420,25 @@ def search_literature_for_project(
                     continue
                 context = str(plan_entry.get("context") or "introduction")
                 fallback_limit = min(limit, 2) if context in {"data", "methods"} else min(limit, 6)
-                context_items = search_free_literature(context_query, limit=fallback_limit)
+                context_items = search_free_literature(
+                    context_query, limit=fallback_limit, provider_backoffs=legacy_backoffs,
+                )
+                free_report = _query_provider_outcome(context_items, query=context_query, context=f"{context}_fallback")
+                provider_report = {}
                 if specialized_enabled and context_query.lower() not in specialized_queries:
-                    specialized_items, provider_report = search_provider_router(context_query, limit=fallback_limit, query_contract=query_contract)
+                    specialized_items, provider_report = search_provider_router(
+                        context_query, limit=fallback_limit, query_contract=query_contract, openalex_backoff=openalex_backoff,
+                    )
                     for specialized_item in specialized_items:
                         specialized_item["search_context"] = context
                         specialized_item["search_query"] = context_query
                     context_items.extend(specialized_items)
                     search_queries.setdefault("provider_router_runs", []).append(provider_report)
                     specialized_queries.add(context_query.lower())
-                provider_queries.append(_query_provider_outcome(context_items, query=context_query, context=f"{context}_fallback"))
+                provider_queries.append(_with_routed_provider_outcome(
+                    free_report, provider_report, item_count=len(context_items),
+                ))
+                context_items = [unscoped_candidate(item) for item in context_items]
                 for item in context_items:
                     item["search_context"] = context
                     item["search_query"] = context_query
@@ -1217,9 +1460,17 @@ def search_literature_for_project(
             if fallback_entries:
                 search_queries["fallback_query_plan"] = fallback_entries
     external_item_count = len(items or [])
-    lineage_seeds, lineage_report = _load_verified_lineage_reference_seeds(project)
+    openalex_rediscoveries: list[OpenAlexRediscovery] = []
+    openalex_conflicts: list[dict[str, str]] = []
+    if (online_enabled and str(search_queries.get("merge_mode") or "").strip().lower() != "replace"
+            and any(observed_openalex_work_id(item) for item in items)):
+        baseline = _load_existing_literature_items(state.path / "references")
+        items, openalex_rediscoveries, openalex_conflicts = partition_openalex_rediscoveries(items, baseline)
+    lineage_seeds, lineage_report = (
+        verified_lineage if verified_lineage is not None else _load_verified_lineage_reference_seeds(project)
+    )
     if lineage_seeds:
-        items = [*lineage_seeds, *list(items or [])]
+        items = [*(unscoped_candidate(item) for item in lineage_seeds), *list(items or [])]
     search_queries["lineage_reference_seeds"] = lineage_report
     if fetch_policy_mode:
         from .literature_fetch_policy import load_literature_fetch_policy
@@ -1268,10 +1519,10 @@ def search_literature_for_project(
         "decision_packet_hash": paper_fetch_manifest.get("decision_packet_hash"),
         "postfetch_assessment_hash": paper_fetch_manifest.get("postfetch_assessment_hash"),
     }
-    specialized_reports = search_queries.get("provider_router_runs") if isinstance(search_queries.get("provider_router_runs"), list) else []
-    search_queries["provider_execution_report"] = aggregate_provider_runs([*provider_queries, *specialized_reports])
+    search_queries["provider_execution_report"] = aggregate_provider_runs(provider_queries)
     _write_json(state.path / "references" / "literature_source_collection.json", source_collection_report)
-    result = write_reference_outputs(project, list(items or []), query=final_query, search_queries=search_queries, limit=limit)
+    result = write_reference_outputs(project, list(items or []), query=final_query, search_queries=search_queries, limit=limit,
+                                     openalex_rediscoveries=openalex_rediscoveries)
     if enrich_code_sources:
         from .literature_code_enrichment import LiteratureCodeEnrichmentError, enrich_literature_code_leads
 
@@ -1292,6 +1543,9 @@ def search_literature_for_project(
                 "executed": False,
             }
         result["code_source_enrichment"] = code_sources
+        for key in ("review_publication", "output_manifest"):
+            if key in code_sources:
+                result[key] = code_sources[key]
         result["code_source_outputs"] = [
             item
             for item in (
@@ -1311,7 +1565,16 @@ def search_literature_for_project(
                 manifest_payload = {}
             manifest_payload["output_files"] = list(dict.fromkeys([*(manifest_payload.get("output_files") or []), *result["code_source_outputs"]]))
             _write_json(manifest_path, manifest_payload)
-    if from_json:
+    if research_queries is not None:
+        discovered = {work_id for row in provider_queries for work_id in row["candidate_work_ids"]}
+        provider_status = _aggregate_provider_status(provider_queries, item_count=len(discovered))
+        if not discovered and provider_status == "success_empty":
+            provider_status = next((row["status"] for row in provider_queries if row["status"] != "success_empty"), "success_empty")
+        source_mode = "research_query_plan"
+        if scoped_zotero_supplement and zotero_manifest is not None:
+            zotero_manifest["supplemental_item_count"] = len(discovered - {canonical_work_id(item) for item in zotero_items})
+            zotero_manifest["supplemental_queries"] = [row["query"] for row in research_queries]
+    elif from_json:
         provider_status = "offline_fallback"
         source_mode = "local_json"
     elif zotero_collection:
@@ -1334,9 +1597,20 @@ def search_literature_for_project(
         "external_item_count": external_item_count,
         "lineage_item_count": len(lineage_seeds),
         "final_item_count": int(result.get("item_count") or 0),
+        "partial_provider_failure": any(row.get("partial_provider_failure") for row in provider_queries),
         "provider_execution": search_queries.get("provider_execution_report"),
         "queries": provider_queries,
     }
+    if research_queries is not None:
+        provider_report["topic_discovery_work_count"] = len({work_id for row in provider_queries for work_id in row["candidate_work_ids"]})
+    if screening := paper_fetch_manifest.get("research_scope_screening"):
+        result["research_scope_screening"] = {
+            **screening, "path": str(state.path / "references" / "prefetch_relevance_report.json"),
+        }
+        provider_report["research_scope_screening"] = screening
+    rediscovery_report = [*openalex_conflicts, *(result.get("openalex_rediscoveries") or [])]
+    if rediscovery_report:
+        provider_report["openalex_rediscoveries"] = rediscovery_report
     provider_report_path = state.path / "references" / "literature_provider_report.json"
     _write_json(provider_report_path, provider_report)
     stage_manifest_path = state.path / "references" / "stage_manifest.json"
@@ -1357,5 +1631,8 @@ def search_literature_for_project(
         result["zotero_imported_count"] = zotero_manifest.get("usable_item_count", 0)
         result["zotero_supplemental_count"] = zotero_manifest.get("supplemental_item_count", 0)
     result["provider_status"] = provider_status
+    result["partial_provider_failure"] = provider_report["partial_provider_failure"]
     result["literature_provider_report"] = str(provider_report_path)
+    if planning is not None:
+        result["literature_plan"] = {**planning, "path": str(state.path / query_contract_path)}
     return result

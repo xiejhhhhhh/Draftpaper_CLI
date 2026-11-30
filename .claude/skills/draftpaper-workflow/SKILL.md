@@ -6,12 +6,11 @@ description: Use when Claude Code, Codex, or another supported coding agent oper
 
 # Draftpaper-loop Workflow
 
-Use the installed `draftpaper_cli` CLI as the workflow authority. Do not infer
-stage order from memory or edit workflow state by hand. Do not directly edit project.json. Do not directly edit stage_manifest files, including passports, evidence snapshots, or append-only ledgers.
+Use `draftpaper_cli` as authority. Never infer stage order or hand-edit workflow state. Do not directly edit project.json. Do not directly edit stage_manifest files, passports, evidence snapshots, or append-only ledgers.
 
 ## Control Loop
 
-Before changing a project, run:
+Before project changes:
 
 ```powershell
 python -m draftpaper_cli.cli session-preflight --project <project>
@@ -19,25 +18,25 @@ python -m draftpaper_cli.cli status --project <project>
 python -m draftpaper_cli.cli verify-next-action --project <project>
 ```
 
-Use `continue` only when its reported preconditions pass. A runtime identity
-mismatch stops the workflow; after an accepted runtime update, use
-`session-preflight --accept-runtime-update`. If a transaction reports
-`rollback_incomplete`, stop and use `doctor` or `recover`.
+After preconditions pass, accept runtime updates explicitly with
+`session-preflight --accept-runtime-update`; mismatches stop workflow.
+Status omits bodies; audit explicitly before release.
+On `rollback_incomplete`, preserve unattributed files; inspect receipts with `doctor`.
+Never blindly restore/rerun.
 
 ## Environment
 
-Before publication, run `doctor --target publication --json`. On Windows,
+Before publication, run `doctor --target publication --json`. Windows:
 `tools/bootstrap_windows_environment.ps1 -Mode Check` checks Visual C++ x64,
-Git, and MiKTeX. Review remediation, then verify in a temporary directory:
+Git, and MiKTeX. Verify remediation in temporary outputs:
 
 ```powershell
 python -m draftpaper_cli verify-environment --target publication --compile-latex --output <output>
 ```
 
-It checks pypdf, XeLaTeX/pdfLaTeX, BibTeX, `kpsewhich`, citations, and a
-non-empty PDF. Output stays in that directory; never target a real paper
-project. End-to-end checks use a separate temporary project. MinerU, GPU,
-Node.js, Java, and discipline packages are optional. Use
+Checks include pypdf, XeLaTeX/pdfLaTeX, BibTeX, `kpsewhich`, citations and
+non-empty PDF. Never test on real papers. MinerU, GPU,
+Node.js, Java and discipline packages are optional. Use
 `requirements/runtime-constraints.txt` with the selected extra. `minimal` and
 `plotting` support Python 3.10-3.12; other extras need 3.11-3.12. `research`
 adds fulltext; `agent` adds MCP. Browser assets are opt-in. Doctor does not
@@ -45,24 +44,35 @@ expose optional-provider secrets.
 
 ## Evidence and Literature
 
-Fixtures, mocks, and plan-only plugins test contracts, not scientific results.
-Record local method inputs, outputs, hashes, and scope. Validate
+Fixtures/mocks/plan-only plugins test contracts, not scientific results.
+Record method inputs, outputs, hashes, scope. Validate
 `MetricEvidence`, `CountEvidence`, active `RunEvidenceBundle`, and
 `FigureCodeTrace v2`; compare identity before values because models, cohorts,
 splits, or denominators may differ.
 
-Literature discovery, identity resolution, and full-text fetching are separate.
-`search-literature` proposes candidates, applies symmetric discipline/topic
-gates, and resolves DOI/title/author/year identity. The vendored paper-fetch
-adapter resolves known candidates and fetches evidence on demand; it does not
-discover topics or justify fetching every result. Re-score fetched content;
-keep mismatched, off-topic, ambiguous, review-required, and orphan records out
-of active snapshots, citation pools, summaries, and Agent context. GitHub and
-Zenodo code leads stay metadata-only unless the guarded archive route is
-approved; never execute third-party code during enrichment.
+Use the default `search-literature` plan: Core derives separate primary-evidence and
+method-background queries from the current idea and matching blueprint. If `literature_plan` has gaps, first
+resolve them from existing project context and use a validated query plan if needed.
+Ask only about the unresolved scope; never retry with an unscoped query.
+Plan readiness is not evidence readiness. If `research_scope_screening` reports no
+primary pass, inspect the per-query missing anchors and task/material reasons first.
+Report method-only matches separately; do not drop a required scientific condition.
 
-After search, inspect the hash-bound packet from
-`prepare-literature-admission`; accept, exclude, or defer every candidate.
+`search-literature` discovers candidates through symmetric discipline/topic gates;
+vendored paper-fetch resolves DOI/title/author/year and fetches evidence only on demand.
+Re-score fetched content; mismatched, off-topic, ambiguous, review-required and orphan
+records never enter active snapshots, citation pools, summaries or Agent context.
+GitHub/Zenodo leads remain metadata-only until guarded archive approval;
+never execute third-party code during enrichment.
+
+Agent decides accept/exclude/defer with reasons via `prepare-literature-admission`; humans correct. Reuse current decisions; Agent fills gaps.
+Link both indexes: `references/review/index.html` (absolute path, verified PDFs, exclusions).
+`rebuild-literature-index --reading-plan qa/reading_plan.json --record-reading-plan` saves scope. Check `review_publication.reading`.
+Learn reads Core. `register-zotero-attachment`/`register-local-attachment` map exact PDFs; local requires reviewed SHA256; no scans.
+Use `prepare-literature-analysis`/`apply-literature-analysis --binding-hash <reviewed-hash>`. `purpose: display_translation`: bind source-field hashes; preserve originals, expire stale translations. No model/API or science confirmation. `--attachment-read-budget`: default64MiB/max1GiB; no parsing.
+Shared `required_parse_capabilities` verifies text/tables/formulas (8MiB/file), not branding; select that connection capability. Request missing structures from Core.
+Preview held requests with `recover-literature-request`; apply its reviewed hash (unknown outcomes require `--acknowledge-duplicate-risk`), then rerun the original command with current permissions.
+`request-literature-fulltext` requires network consent; review before `apply-literature-sync`.
 Gate-rejected candidates need a reason and explicit override before activation.
 Run `activate-literature-corpus` with that packet hash and decision manifest,
 then `review-literature-coverage`. Teaching uses only the explicitly confirmed
@@ -119,14 +129,13 @@ new batch; retain the old packet as audit-only.
 
 ## Stage Order
 
-Use the CLI-owned sequence: `create-project`, `search-literature`,
+CLI-owned sequence: `create-project`, `search-literature`,
 `resolve-journal-template`, `generate-plan`, `collect-method-plan`,
 `verify-methods`, `assess-result-validity`, `inventory-results`,
 `write-results`, `write-introduction`, `write-methods`, `write-discussion`,
 `assemble-latex`, and `quality-check`. When references change, regenerate the
 affected plan and writing. When results change, reopen core evidence and
-regenerate Results and downstream sections; use `status` to compute stale
-scope.
+regenerate Results and downstream sections; audit drift for full stale scope.
 
 ## Evidence and Revision
 

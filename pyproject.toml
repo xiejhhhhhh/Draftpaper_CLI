@@ -12,7 +12,7 @@ keywords = ["research", "latex", "paper-writing", "cli", "codex-skills", "claude
 dependencies = [
   "Pillow>=10",
   "PyYAML>=6.0",
-  "bibtexparser>=1.4",
+  "bibtexparser>=1.4,<2",
   "pypdf>=4",
   "jsonschema>=4.22,<5",
 ]

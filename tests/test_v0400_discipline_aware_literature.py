@@ -117,7 +117,9 @@ def test_astronomy_provider_plan_prioritizes_ads_before_supplemental_openalex() 
 
 
 def test_online_search_uses_discipline_provider_router_by_default(tmp_path) -> None:
-    project = create_project(root=tmp_path / "projects", idea="Euclid galaxy morphology", field="astronomy").path
+    project = create_project(
+        root=tmp_path / "projects", idea="Classification of Euclid galaxy morphology using spectroscopy", field="astronomy",
+    ).path
     with patch("draftpaper_cli.literature_search.search_free_literature", return_value=[]), patch(
         "draftpaper_cli.literature_search.search_provider_router",
         return_value=([], {"provider_status": [], "degraded": False}),

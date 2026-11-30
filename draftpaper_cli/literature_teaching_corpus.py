@@ -20,6 +20,8 @@ from collections.abc import Mapping
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from .literature_transactions import literature_write
+from .state_kernel import atomic_write_json
 
 TEACHING_CORPUS_SCHEMA = "dpl.literature_teaching_corpus.v1"
 TEACHING_CORPUS_PATH = "references/literature_teaching_corpus_manifest.json"
@@ -370,6 +372,7 @@ def build_literature_teaching_corpus(project: str | Path) -> dict[str, Any]:
             for name, value in {
                 "doi": record.get("doi_normalized") or item.get("doi"),
                 "arxiv": record.get("arxiv_id") or item.get("arxiv_id"),
+                "openalex_id": record.get("openalex_id"),
                 "url": record.get("canonical_url") or item.get("url"),
             }.items()
             if str(value or "").strip()
@@ -532,6 +535,7 @@ def _exclusion_reason(
     return ";".join(missing) or "not_admitted"
 
 
+@literature_write
 def write_literature_teaching_corpus(project: str | Path) -> dict[str, Any]:
     """Materialize the manifest atomically under the project ``references`` root."""
 
@@ -546,9 +550,7 @@ def write_literature_teaching_corpus(project: str | Path) -> dict[str, Any]:
         and previous.get("generated_at")
     ):
         document["generated_at"] = previous["generated_at"]
-    temporary = target.with_suffix(".json.tmp")
-    temporary.write_text(json.dumps(document, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    temporary.replace(target)
+    atomic_write_json(target, document)
     return document
 
 

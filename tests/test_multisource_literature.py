@@ -40,7 +40,10 @@ def test_search_aggregates_json_zotero_local_and_online_sources() -> None:
         ), patch("draftpaper_cli.literature_search.search_provider_router", return_value=([online], {"status": "loaded"})), patch(
             "draftpaper_cli.literature_search.enrich_with_paper_fetch", side_effect=lambda project_path, items: (items, {})
         ):
-            search_literature_for_project(project, from_json=json_file, zotero_collection="C", zotero_supplement=False, include_online=True)
+            search_literature_for_project(
+                project, query="Image classification", from_json=json_file,
+                zotero_collection="C", zotero_supplement=False, include_online=True,
+            )
         items = json.loads((project / "references" / "literature_items.json").read_text(encoding="utf-8"))
         assert {item["title"] for item in items} == {"Local source", "Manual source", "Zotero source", "Online image classification benchmark"}
         source_categories = {category for item in items for category in item["source_records"][0].get("source_type", "").split("|")}

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from typing import Iterable
+from typing import Iterable, TypedDict
 
 from .literature_discipline_policy import (
     DISCIPLINE_ONTOLOGY,
@@ -39,6 +39,56 @@ _ALIASES: dict[str, tuple[str, ...]] = {
     "医学": ("medicine", "clinical", "medical"),
     "公共治理": ("public governance", "public administration", "policy implementation"),
 }
+
+_PURPOSE_TITLE = re.compile(r"(?:面向|针对)\s*([^的\r\n]{4,96})的([^。！？\r\n]{2,120})")
+_PURPOSE_SUBJECT = re.compile(r"([\u3400-\u9fff]{2,24})(?:\s*[（(]([A-Za-z][A-Za-z0-9 -]{1,71})[）)])?")
+_PURPOSE_TASKS: dict[str, tuple[str, ...]] = {
+    "提前预警": ("早期预警", "预警", "early warning"),
+    "早期预警": ("提前预警", "预警", "early warning"),
+    "预警": ("early warning",),
+    "预测": ("prediction", "forecasting"),
+    "监测": ("monitoring",),
+    "检测": ("detection",),
+    "识别": ("recognition",),
+    "分类": ("classification",),
+    "评估": ("assessment", "evaluation"),
+}
+_PURPOSE_METHODS = (
+    ("高光谱", "hyperspectral"), ("遥感", "remote sensing"),
+    ("光谱", "spectral", "spectroscopy"), ("雷达", "radar"),
+    ("图神经网络", "graph neural network"), ("时序", "time series", "temporal"),
+    ("深度学习", "deep learning"), ("机器学习", "machine learning"),
+)
+
+
+class CjkTitleFocus(TypedDict):
+    subject: list[str]
+    task: list[str]
+    method_groups: list[list[str]]
+
+
+def cjk_title_focus(title: str) -> CjkTitleFocus | None:
+    """Recognize an explicit purpose title without translating its subject."""
+    match = _PURPOSE_TITLE.fullmatch(title.strip())
+    if not match:
+        return None
+    purpose, methods = match.groups()
+    task = next((name for name in _PURPOSE_TASKS if purpose.rstrip().endswith(name)), "")
+    if not task:
+        return None
+    subject = _PURPOSE_SUBJECT.fullmatch(purpose.rstrip().removesuffix(task).strip())
+    if not subject:
+        return None
+    chinese, declared_english = subject.groups()
+    groups = []
+    for terms in _PURPOSE_METHODS:
+        if terms[0] in methods and not any(terms[0] in group[0] for group in groups):
+            groups.append(list(terms))
+    return {
+        "subject": [chinese, " ".join(declared_english.split())] if declared_english else [chinese],
+        "task": [task, *_PURPOSE_TASKS[task]],
+        "method_groups": groups,
+    }
 
 def _normalized(text: str) -> str:
     return re.sub(r"\s+", " ", str(text or "").strip().lower())

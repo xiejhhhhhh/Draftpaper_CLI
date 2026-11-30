@@ -375,19 +375,25 @@ def doctor_project(project: str | Path | None = None, *, explain: bool = False, 
     duplicate = _read(root / "references" / "reference_duplicate_report.json")
     literature_provider = _read(root / "references" / "literature_provider_report.json")
     literature_provider_status = str(literature_provider.get("status") or "not_run")
-    if literature_provider_status in {"provider_error", "auth_required", "rate_limited"}:
+    partial_provider_failure = literature_provider.get("partial_provider_failure") is True
+    if partial_provider_failure or literature_provider_status in {"provider_error", "auth_required", "rate_limited"}:
         summary = {
             "provider_error": "Literature provider execution failed.",
             "auth_required": "Literature provider authentication is required.",
             "rate_limited": "Literature provider rate limit was reached.",
-        }[literature_provider_status]
+        }.get(literature_provider_status, "Literature search had partial provider coverage.")
+        review_required = partial_provider_failure or literature_provider_status in {"auth_required", "rate_limited"}
         findings.append(_finding(
             "literature_provider",
             "warning",
             summary,
-            "An empty candidate set cannot be interpreted as evidence that no relevant literature exists.",
+            ("Inspect the provider report for affected queries and recovery hints before retrying. "
+             "Incomplete coverage does not establish that relevant literature is absent."
+             if review_required else
+             "An empty candidate set cannot be interpreted as evidence that no relevant literature exists."),
             artifacts=["references/literature_provider_report.json"],
-            next_command=f'python -m draftpaper_cli.cli search-literature --project "{root}"',
+            automatic_or_manual="manual" if review_required else "automatic",
+            next_command=None if review_required else f'python -m draftpaper_cli.cli search-literature --project "{root}"',
         ))
     if duplicate.get("status") == "confirmation_required":
         findings.append(_finding("reference_metadata", "warning", "Related reference versions require a preferred citable version decision.", "The bibliography may render one work as multiple year-suffixed citations.", artifacts=["references/reference_duplicate_report.json"], automatic_or_manual="manual", next_command=f'python -m draftpaper_cli.cli inspect-reference-duplicates --project "{root}"'))

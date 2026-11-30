@@ -12,6 +12,8 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
 
+from .managed_write_observer import managed_write
+
 
 class StateKernelError(RuntimeError):
     """Raised when authoritative state cannot be read or committed safely."""
@@ -19,6 +21,7 @@ class StateKernelError(RuntimeError):
 
 _THREAD_LOCKS_GUARD = threading.Lock()
 _THREAD_LOCKS: dict[str, threading.RLock] = {}
+_HELD_LOCKS = threading.local()
 
 
 def _thread_lock_for(lock_path: Path) -> threading.RLock:
@@ -58,6 +61,12 @@ def file_lock(target: str | Path) -> Iterator[None]:
     lock_dir.mkdir(parents=True, exist_ok=True)
     lock_path = lock_dir / (hashlib.sha256(str(path.resolve()).encode("utf-8")).hexdigest()[:24] + ".lock")
     with _thread_lock_for(lock_path):
+        if not hasattr(_HELD_LOCKS, "keys"):
+            _HELD_LOCKS.keys = set()
+        key = (os.getpid(), str(lock_path))
+        if key in _HELD_LOCKS.keys:
+            yield
+            return
         with lock_path.open("a+b") as handle:
             handle.seek(0)
             if handle.tell() == 0 and lock_path.stat().st_size == 0:
@@ -69,9 +78,11 @@ def file_lock(target: str | Path) -> Iterator[None]:
             else:
                 import fcntl
                 fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+            _HELD_LOCKS.keys.add(key)
             try:
                 yield
             finally:
+                _HELD_LOCKS.keys.discard(key)
                 handle.seek(0)
                 if os.name == "nt":
                     import msvcrt
@@ -84,26 +95,13 @@ def file_lock(target: str | Path) -> Iterator[None]:
 
 
 def atomic_write_text(path: str | Path, text: str, *, encoding: str = "utf-8") -> None:
-    target = Path(path)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    with file_lock(target):
-        short_id = hashlib.sha256(target.name.encode("utf-8")).hexdigest()[:10]
-        descriptor, temp_name = tempfile.mkstemp(prefix=f".dpl-{short_id}-", suffix=".tmp", dir=target.parent)
-        try:
-            with os.fdopen(descriptor, "w", encoding=encoding, newline="") as handle:
-                handle.write(text)
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.replace(temp_name, target)
-        finally:
-            if os.path.exists(temp_name):
-                os.unlink(temp_name)
+    atomic_write_bytes(path, text.encode(encoding))
 
 
 def atomic_write_bytes(path: str | Path, content: bytes) -> None:
     target = Path(path)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    with file_lock(target):
+    with file_lock(target), managed_write(target, content):
+        target.parent.mkdir(parents=True, exist_ok=True)
         short_id = hashlib.sha256(target.name.encode("utf-8")).hexdigest()[:10]
         descriptor, temp_name = tempfile.mkstemp(prefix=f".dpl-{short_id}-", suffix=".tmp", dir=target.parent)
         try:
@@ -131,9 +129,9 @@ def append_jsonl_locked(path: str | Path, payload: dict[str, Any]) -> None:
     if not isinstance(payload, dict):
         raise StateKernelError("JSONL event must be an object.")
     target = Path(path)
-    target.parent.mkdir(parents=True, exist_ok=True)
     encoded = (json.dumps(payload, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8")
-    with file_lock(target):
+    with file_lock(target), managed_write(target, encoded, append=True):
+        target.parent.mkdir(parents=True, exist_ok=True)
         with target.open("ab") as handle:
             handle.write(encoded)
             handle.flush()

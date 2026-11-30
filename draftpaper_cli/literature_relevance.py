@@ -7,6 +7,8 @@ from typing import Any
 
 from .literature_discipline_policy import assess_discipline_compatibility, discipline_evidence
 from .literature_language import classify_query_terms, discipline_hypotheses, distinctive_terms, tokenize_multilingual
+from .literature_pdf_abstract import without_unverified_pdf_abstract
+from .literature_research_queries import METHOD, is_non_paper_observation, research_scope_assessment, scoped_identity_verified
 
 
 ROLE_TERMS: dict[str, tuple[str, ...]] = {
@@ -20,7 +22,8 @@ ROLE_TERMS: dict[str, tuple[str, ...]] = {
 
 
 def _text(item: dict[str, Any]) -> str:
-    summary = item.get("deep_summary") if isinstance(item.get("deep_summary"), dict) else {}
+    summary_value = item.get("deep_summary")
+    summary = summary_value if isinstance(summary_value, dict) else {}
     return " ".join(
         str(item.get(key) or "")
         for key in ("title", "abstract", "evidence_notes", "pdf_text_excerpt", "pdf_text", "claim", "intended_use", "publication")
@@ -107,6 +110,25 @@ def _tiered_contract_terms(contract: dict[str, Any]) -> dict[str, list[str]]:
     return inferred
 
 
+def _default_focus_evidence(
+    title: str, abstract: str, contract: dict[str, Any],
+) -> dict[str, Any]:
+    focus = contract.get("default_topic_focus")
+    if not isinstance(focus, dict) or contract.get("research_queries"):
+        return {}
+
+    def hits(terms: list[str]) -> list[str]:
+        return [term for term in terms if _contains(title, term) or _contains(abstract, term)]
+
+    subject = hits(focus["subject"])
+    task = hits(focus["task"])
+    methods = [hit for group in focus["method_groups"] for hit in hits(group)]
+    return {
+        "status": "subject_missing" if not subject else "subject_only" if not (task or methods) else "anchors_present",
+        "subject_hits": subject, "task_hits": task, "method_hits": methods,
+    }
+
+
 def _topic_score(item: dict[str, Any], contract: dict[str, Any]) -> tuple[float, list[str], dict[str, Any]]:
     title = str(item.get("title") or "")
     abstract = " ".join(str(item.get(key) or "") for key in ("abstract", "evidence_notes", "pdf_text_excerpt"))
@@ -114,7 +136,8 @@ def _topic_score(item: dict[str, Any], contract: dict[str, Any]) -> tuple[float,
     combined = _normalized(" ".join([title, abstract]))
     tiers = _tiered_contract_terms(contract)
     aliases = [str(value) for value in contract.get("optional_terms") or [] if str(value).strip()]
-    raw_groups = contract.get("entity_anchor_groups") if isinstance(contract.get("entity_anchor_groups"), list) else []
+    group_value = contract.get("entity_anchor_groups")
+    raw_groups = group_value if isinstance(group_value, list) else []
     entity_groups = [
         [str(value) for value in group if str(value).strip()]
         for group in raw_groups
@@ -160,6 +183,8 @@ def _topic_score(item: dict[str, Any], contract: dict[str, Any]) -> tuple[float,
         "generic_hits": generic_hits,
         "generic_only_match": generic_only,
     }
+    if focus := _default_focus_evidence(title_text, _normalized(item.get("abstract")), contract):
+        details["default_topic_focus"] = focus
     return round(max(0.0, min(1.0, score)), 4), sorted(set(high_value_hits) | set(generic_hits)), details
 
 
@@ -196,15 +221,21 @@ def score_reference(item: dict[str, Any], contract: dict[str, Any]) -> dict[str,
     }
 
 
-def apply_relevance_gate(items: list[dict[str, Any]], contract: dict[str, Any]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+def apply_relevance_gate(
+    items: list[dict[str, Any]], contract: dict[str, Any],
+    *, scope_observations: list[dict[str, Any]] | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     accepted: list[dict[str, Any]] = []
     rejected: list[dict[str, Any]] = []
     for raw in items:
-        item = dict(raw)
-        scores = score_reference(item, contract)
+        item = without_unverified_pdf_abstract(dict(raw))
+        query_checks = {} if scope_observations is not None else None
+        scope = research_scope_assessment(item, contract, query_checks=query_checks)
+        scoped_input = {key: item.get(key) for key in ("title", "abstract", "authors", "year", "doi", "publication")}
+        scores = score_reference(scoped_input if scope is not None else item, contract)
         item.update(scores)
         curated = bool(item.get("user_confirmed") or item.get("retained") or item.get("reference_origin") in {"existing_zotero", "local_import", "manual"})
-        if curated:
+        if curated and scope is None:
             item["candidate_state"] = "curated_unverified"
             item["gate_state"] = "review_required"
             item["review_codes"] = ["user_curated_requires_evidence_review"]
@@ -213,21 +244,46 @@ def apply_relevance_gate(items: list[dict[str, Any]], contract: dict[str, Any]) 
         rejection_codes: list[str] = []
         review_codes: list[str] = []
         topic_score = float(scores["topic_relevance_score"])
-        if topic_score < 0.35:
-            rejection_codes.append("topic_mismatch")
-        elif topic_score < 0.55:
-            review_codes.append("topic_borderline")
-        if scores["topic_evidence"].get("generic_only_match"):
-            rejection_codes.append("generic_terms_only")
+        if scope is None:
+            focus_status = scores["topic_evidence"].get("default_topic_focus", {}).get("status")
+            if focus_status == "subject_missing":
+                rejection_codes.append("topic_subject_mismatch")
+            elif focus_status == "subject_only":
+                review_codes.append("topic_task_or_method_unverified")
+            if topic_score < 0.35:
+                rejection_codes.append("topic_mismatch")
+            elif topic_score < 0.55:
+                review_codes.append("topic_borderline")
+            if scores["topic_evidence"].get("generic_only_match"):
+                rejection_codes.append("generic_terms_only")
+        else:
+            item["research_scope_assessment"] = scope
+            item["research_evidence_scope"] = scope["purpose"]
+            if item.get("provider_observation_conflict"):
+                review_codes.append("provider_observation_conflict")
+            if is_non_paper_observation(item):
+                rejection_codes.append("non_paper_provider_record")
+            if scope["status"] == "mismatch":
+                rejection_codes.append("research_scope_mismatch")
+            elif scope["status"] == "pending_material":
+                review_codes.append("research_scope_task_evidence_needed" if scope.get("primary_task_evidence_pending_query_ids")
+                                    else "research_scope_material_needed")
         discipline_state = str(scores["discipline_assessment"].get("state") or "review_required")
-        if discipline_state == "rejected":
-            rejection_codes.append("discipline_mismatch")
-        elif discipline_state == "review_required":
-            review_codes.extend(str(value) for value in scores["discipline_assessment"].get("reason_codes") or [])
+        if scope is None or scope["purpose"] != METHOD and scope["status"] != "pending_material":
+            if discipline_state == "rejected":
+                rejection_codes.append("discipline_mismatch")
+            elif discipline_state == "review_required":
+                review_codes.extend(str(value) for value in scores["discipline_assessment"].get("reason_codes") or [])
         if not item.get("title"):
             rejection_codes.append("metadata_unresolved")
         elif not item.get("authors"):
             review_codes.append("authors_unresolved")
+        if scope is not None:
+            item["citation_eligibility"] = (
+                "not_eligible" if rejection_codes else
+                "not_eligible_pending_review" if review_codes or not scoped_identity_verified(item) else
+                "context_only" if scope["purpose"] == METHOD else "eligible_for_declared_role"
+            )
         if rejection_codes:
             item["candidate_state"] = "rejected"
             item["gate_state"] = "rejected"
@@ -242,4 +298,10 @@ def apply_relevance_gate(items: list[dict[str, Any]], contract: dict[str, Any]) 
             item["candidate_state"] = "relevance_passed"
             item["gate_state"] = "accepted"
             accepted.append(item)
+        if scope_observations is not None and query_checks:
+            scope_observations.append({
+                "query_checks": query_checks,
+                "gate_state": item["gate_state"],
+                "gate_reasons": rejection_codes or review_codes,
+            })
     return accepted, rejected

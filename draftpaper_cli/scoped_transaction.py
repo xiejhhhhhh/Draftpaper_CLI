@@ -23,12 +23,18 @@ class ScopedProjectTransaction:
     def __init__(self, project: str | Path, patterns: Iterable[str]) -> None:
         self.root = Path(project).expanduser().resolve(strict=True)
         self.patterns = tuple(dict.fromkeys(str(pattern).replace("\\", "/") for pattern in patterns))
+        if any(Path(pattern).is_absolute() or Path(pattern).drive or pattern.startswith("/") or ".." in Path(pattern).parts for pattern in self.patterns):
+            raise ValueError("Transaction outputs must be safe relative project paths")
         self._baseline = self._snapshot()
         self._committed = False
 
     def _snapshot(self) -> dict[str, bytes]:
         snapshot: dict[str, bytes] = {}
-        for path in self.root.rglob("*"):
+        literal_only = all(not any(char in pattern for char in "*?[") for pattern in self.patterns)
+        paths = (self.root / pattern for pattern in self.patterns) if literal_only else self.root.rglob("*")
+        for path in paths:
+            if not path.resolve().is_relative_to(self.root):
+                raise ValueError("Unsafe transaction path outside the project")
             if not path.is_file() or path.is_symlink():
                 continue
             relative = path.relative_to(self.root).as_posix()
@@ -47,6 +53,8 @@ class ScopedProjectTransaction:
                 path.unlink()
         for relative, content in self._baseline.items():
             path = self.root / relative
+            if path.is_symlink() or not path.resolve().is_relative_to(self.root):
+                raise ValueError("Unsafe transaction restore path outside the project")
             if not path.exists() or path.read_bytes() != content:
                 atomic_write_bytes(path, content)
 

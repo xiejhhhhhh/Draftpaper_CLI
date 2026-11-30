@@ -1,0 +1,42 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "dpl.literature_material_request.v1",
+  "title": "Recoverable project-scoped material request claim",
+  "type": "object",
+  "required": ["schema_version", "request_id", "status", "phase", "owner_token", "attempt", "lease_until", "updated_at", "result_ref"],
+  "properties": {
+    "schema_version": {"const": "dpl.literature_material_request.v1"},
+    "request_id": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+    "status": {"enum": ["pending", "available", "failed", "awaiting_user", "outcome_unknown", "retry_ready"]},
+    "phase": {"enum": ["claimed", "executing", "remote_dispatched", "remote_completed", "finished"]},
+    "owner_token": {"type": "string", "pattern": "^[a-f0-9]{32}$"},
+    "attempt": {"type": "integer", "minimum": 1},
+    "lease_until": {"type": "number"},
+    "updated_at": {"type": "number"},
+    "recovery_ref": {
+      "type": "object",
+      "required": ["project_id", "packet_hash", "receipt_path"],
+      "properties": {
+        "project_id": {"type": "string", "minLength": 1},
+        "packet_hash": {"type": "string", "pattern": "^sha256:[a-f0-9]{64}$"},
+        "receipt_path": {"type": "string", "pattern": "^\\.draftpaper/literature-request-recoveries/[a-f0-9]{16}-[a-f0-9]{16}\\.json$"}
+      },
+      "additionalProperties": false
+    },
+    "result_ref": {
+      "type": "object",
+      "properties": {
+        "receipt_path": {"type": "string", "pattern": "^references/", "not": {"pattern": "(^|/)\\.\\.(/|$)|[:\\\\]"}},
+        "request_fingerprint": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+        "receipt_sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+        "work_binding_sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"}
+      },
+      "additionalProperties": false
+    }
+  },
+  "allOf": [
+    {"if": {"properties": {"status": {"const": "available"}}}, "then": {"properties": {"result_ref": {"required": ["receipt_path"]}}}},
+    {"if": {"properties": {"status": {"const": "retry_ready"}}}, "then": {"required": ["recovery_ref"], "properties": {"phase": {"const": "finished"}}}}
+  ],
+  "additionalProperties": false
+}

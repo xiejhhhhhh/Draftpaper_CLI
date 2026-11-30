@@ -14,6 +14,7 @@ from typing import Any
 from .project_scaffold import _write_json
 from .project_state import load_project, update_project_state
 from .safe_fetch import SafeFetchError, fetch_text
+from .state_kernel import atomic_write_text
 
 
 OVERLEAF_TEMPLATE_SEARCH = "https://www.overleaf.com/latex/templates"
@@ -187,6 +188,34 @@ def _render_generic_template(project_meta: dict[str, Any]) -> str:
     ])
 
 
+def _render_elsarticle_template(target_journal: str, bibliography_style: str) -> str:
+    style = bibliography_style if re.fullmatch(r"[A-Za-z0-9_-]+", bibliography_style) else "elsarticle-harv"
+    options = "preprint,12pt,authoryear" if "harv" in style or style == "plainnat" else "preprint,12pt"
+    return "\n".join([
+        f"\\documentclass[{options}]{{elsarticle}}",
+        r"\usepackage{amsmath,amssymb,booktabs}",
+        r"\usepackage[hidelinks]{hyperref}",
+        f"\\journal{{{target_journal}}}",
+        r"\begin{document}",
+        r"\begin{frontmatter}",
+        r"\title{%%DRAFTPAPER_TITLE%%}",
+        r"\author{Author details pending}",
+        r"\affiliation{organization={Affiliation pending}}",
+        r"\begin{abstract}",
+        "Abstract pending research completion and author review.",
+        r"\end{abstract}",
+        r"\begin{keyword}",
+        r"Research keywords pending author review",
+        r"\end{keyword}",
+        r"\end{frontmatter}",
+        "%%DRAFTPAPER_SECTIONS%%",
+        f"\\bibliographystyle{{{style}}}",
+        r"\bibliography{library}",
+        r"\end{document}",
+        "",
+    ])
+
+
 def _render_profile(
     *,
     project_meta: dict[str, Any],
@@ -321,18 +350,23 @@ def resolve_journal_template(
     }
     template_tex = source_tex or (_render_aas_template(state.metadata, journal) if _target_to_overleaf_url(journal) else _render_generic_template(state.metadata))
     if "%%DRAFTPAPER_SECTIONS%%" not in template_tex:
-        template_tex = _render_aas_template(state.metadata, journal) if "aastex" in profile["documentclass"].lower() else _render_generic_template(state.metadata)
+        if "aastex" in profile["documentclass"].lower():
+            template_tex = _render_aas_template(state.metadata, journal)
+        elif profile["documentclass"].lower() == "elsarticle":
+            template_tex = _render_elsarticle_template(journal, str(profile.get("bibliography_style") or "elsarticle-harv"))
+        else:
+            template_tex = _render_generic_template(state.metadata)
 
     journal_dir = state.path / "journal_profile"
     journal_dir.mkdir(parents=True, exist_ok=True)
-    (journal_dir / "template_source.html").write_text(source_html, encoding="utf-8")
-    (journal_dir / "template_main.tex").write_text(template_tex, encoding="utf-8")
+    atomic_write_text(journal_dir / "template_source.html", source_html)
+    atomic_write_text(journal_dir / "template_main.tex", template_tex)
     _write_json(journal_dir / "journal_profile.json", profile)
     _write_json(journal_dir / "journal_intent.json", journal_intent)
-    (journal_dir / "journal_guidelines.md").write_text(guidelines, encoding="utf-8")
+    atomic_write_text(journal_dir / "journal_guidelines.md", guidelines)
     latex_template_dir = state.path / "latex" / "template"
     latex_template_dir.mkdir(parents=True, exist_ok=True)
-    (latex_template_dir / "main.tex").write_text(template_tex, encoding="utf-8")
+    atomic_write_text(latex_template_dir / "main.tex", template_tex)
 
     update_project_state(
         state.path,

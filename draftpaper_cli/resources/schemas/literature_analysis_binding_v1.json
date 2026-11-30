@@ -1,0 +1,25 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "dpl.literature_analysis_binding.v1",
+  "title": "Field-scoped literature analysis dependency binding, not scientific approval",
+  "type": "object",
+  "required": ["schema_version", "project_id", "work_id", "summary_field", "fields", "binding_hash"],
+  "properties": {
+    "schema_version": {"const": "dpl.literature_analysis_binding.v1"},
+    "project_id": {"type": "string", "minLength": 1},
+    "work_id": {"type": "string", "minLength": 1},
+    "summary_field": {"enum": ["screening_summary", "deep_summary"]},
+    "binding_hash": {"$ref": "#/$defs/hash"},
+    "fields": {"type": "object", "minProperties": 1, "propertyNames": {"enum": ["one_sentence", "research_question", "data_used", "methods", "scientific_results", "limitations", "relevance_to_study", "read_status", "pdf_excerpt"]}, "additionalProperties": {"type": "object", "required": ["output_hash", "replaces_hash", "dependencies"], "properties": {"output_hash": {"$ref": "#/$defs/hash"}, "replaces_hash": {"$ref": "#/$defs/hash"}, "dependencies": {"type": "array", "minItems": 1, "maxItems": 64, "items": {"oneOf": [{"$ref": "#/$defs/field"}, {"$ref": "#/$defs/parse"}, {"$ref": "#/$defs/passage"}, {"$ref": "#/$defs/collection"}]}}}, "additionalProperties": false}}
+  },
+  "$defs": {
+    "hash": {"type": "string", "pattern": "^sha256:[a-f0-9]{64}$"},
+    "work": {"type": "string", "minLength": 1},
+    "parseKey": {"type": "string", "pattern": "^[a-f0-9]{20}$"},
+    "field": {"type": "object", "required": ["kind", "work_id", "field", "value_hash"], "properties": {"kind": {"const": "field"}, "work_id": {"$ref": "#/$defs/work"}, "field": {"enum": ["title", "authors", "year", "doi", "abstract", "publication", "venue", "keywords", "current_project_use", "citation_weight", "relevance_score", "journal_score", "score_status", "pdf_text_excerpt", "pdf_read_status", "evidence_notes"]}, "value_hash": {"$ref": "#/$defs/hash"}}, "additionalProperties": false},
+    "parse": {"type": "object", "required": ["kind", "work_id", "parse_key", "evidence_hash"], "properties": {"kind": {"const": "parse"}, "work_id": {"$ref": "#/$defs/work"}, "parse_key": {"$ref": "#/$defs/parseKey"}, "evidence_hash": {"$ref": "#/$defs/hash"}}, "additionalProperties": false},
+    "passage": {"type": "object", "required": ["kind", "work_id", "parse_key", "evidence_hash", "passage_index", "passage_hash"], "properties": {"kind": {"const": "passage"}, "work_id": {"$ref": "#/$defs/work"}, "parse_key": {"$ref": "#/$defs/parseKey"}, "evidence_hash": {"$ref": "#/$defs/hash"}, "passage_index": {"type": "integer", "minimum": 0}, "passage_hash": {"$ref": "#/$defs/hash"}}, "additionalProperties": false},
+    "collection": {"type": "object", "required": ["kind", "scope", "members_hash"], "properties": {"kind": {"const": "collection"}, "scope": {"enum": ["candidates", "active", "confirmed"]}, "members_hash": {"$ref": "#/$defs/hash"}}, "additionalProperties": false}
+  },
+  "additionalProperties": false
+}

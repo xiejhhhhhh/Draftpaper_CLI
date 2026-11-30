@@ -9,21 +9,30 @@ import hashlib
 import io
 import json
 import re
-import urllib.request
 from collections import Counter
 from copy import deepcopy
 from datetime import datetime, timezone
 from html import escape
 from html import unescape
 from pathlib import Path
-from typing import Any, Mapping
+from typing import TYPE_CHECKING, Any, Mapping
+
+if TYPE_CHECKING:
+    from .literature_reading_plan import ReadingPlanRequest
 
 from .literature_language import tokenize_multilingual
-from .literature_identity import canonical_work_id
+from .literature_identity import IDENTIFIER_FIELDS, canonical_work_id
+from .literature_metrics import citation_count_origin, merge_citation_origins, reference_citation_count
+from .literature_openalex import OpenAlexRediscovery, apply_openalex_rediscoveries
+from .literature_attachment_integrity import selected_pdf_content
+from .literature_pdf_abstract import LOCAL_ABSTRACT_FIELDS, local_abstract_pending, without_unverified_pdf_abstract
+from .literature_research_queries import METHOD, SCOPE_RESULT_FIELDS, completed_scope_fields
 
 from .html_utils import write_html_report
 from .project_scaffold import _write_json
 from .project_state import load_project, update_stage_status
+from .literature_transactions import literature_write
+from .state_kernel import atomic_write_text
 
 
 REFERENCE_OUTPUTS = [
@@ -35,6 +44,8 @@ REFERENCE_OUTPUTS = [
     "references/literature_review_notes.md",
     "references/literature_review_notes.html",
     "references/literature_summaries/index.html",
+    "references/review/model.json",
+    "references/review/index.html",
     "references/reference_registry.json",
     "references/bibliography_contract.json",
     "references/reference_duplicate_report.json",
@@ -137,6 +148,7 @@ def _escape_bibtex_value(value: Any) -> str:
 
 
 def normalize_reference_item(item: dict[str, Any], index: int) -> dict[str, Any]:
+    item = without_unverified_pdf_abstract(item)
     title = " ".join(str(item.get("title") or f"Untitled source {index + 1}").split())
     authors = [str(author).strip() for author in (item.get("authors") or []) if str(author).strip()]
     search_context = str(item.get("search_context") or "idea").strip().lower()
@@ -172,12 +184,12 @@ def normalize_reference_item(item: dict[str, Any], index: int) -> dict[str, Any]
         "issue": str(item.get("issue") or item.get("number") or "").strip(),
         "pages_or_article_number": str(item.get("pages_or_article_number") or item.get("pages") or item.get("page") or item.get("article_number") or "").strip(),
         "publisher": str(item.get("publisher") or "").strip(),
-        "citation_count": int(item.get("citation_count") or item.get("citationCount") or 0),
+        "citation_count": reference_citation_count(item),
         "source": str(item.get("source") or "unknown").strip(),
         "source_type": source_type,
         "reference_origin": raw_origin,
         "source_records": [dict(record) for record in (item.get("source_records") or []) if isinstance(record, dict)],
-        "field_provenance": item.get("field_provenance") if isinstance(item.get("field_provenance"), dict) else {},
+        "field_provenance": deepcopy(item["field_provenance"]) if isinstance(item.get("field_provenance"), dict) else {},
         "document_parses": [dict(record) for record in (item.get("document_parses") or []) if isinstance(record, dict)],
         "retained": bool(item.get("retained", False)),
         "current_project_use": str(item.get("current_project_use") or "").strip(),
@@ -280,6 +292,7 @@ def normalize_reference_item(item: dict[str, Any], index: int) -> dict[str, Any]
             if normalized.get(field)
         }
     normalized["bibtex_key"] = str(item.get("bibtex_key") or citation_key(normalized, index))
+    normalized["field_provenance"]["citation_count"] = citation_count_origin(item)
     normalized["evidence_notes"] = item.get("evidence_notes") or infer_evidence_summary(normalized)
     return normalized
 
@@ -294,8 +307,33 @@ def _has_reference_value(value: Any) -> bool:
     return True
 
 
+def _preserve_direct_use(target: dict[str, Any], source: dict[str, Any]) -> bool:
+    return (source.get("research_evidence_scope") == METHOD and target.get("research_evidence_scope") != METHOD
+            and target.get("postfetch_state") == "accepted_active"
+            and target.get("identity_resolution_status") in {"resolved_exact", "resolved_probable"})
+
+
 def _merge_reference_fields(target: dict[str, Any], source: dict[str, Any]) -> None:
     """Merge an incoming record without allowing absent fields to erase data."""
+    if not target.get("abstract"):
+        incoming = source.get("local_abstract_binding")
+        selected = str(selected_pdf_content(target) or "").removeprefix("sha256:").casefold()
+        if source.get("abstract") and (not incoming or not selected or incoming.get("file_sha256") == selected):
+            target["abstract"] = source["abstract"]
+            for field in LOCAL_ABSTRACT_FIELDS:
+                target.pop(field, None)
+                if field in source:
+                    target[field] = deepcopy(source[field])
+            origins = dict(target.get("field_provenance") or {})
+            origins.pop("abstract", None)
+            if origin := (source.get("field_provenance") or {}).get("abstract"):
+                origins["abstract"] = origin
+            target["field_provenance"] = origins
+        elif not target.get("local_abstract_status") and source.get("local_abstract_status") == "awaiting_material":
+            target.update({field: source[field] for field in LOCAL_ABSTRACT_FIELDS if field in source})
+    accept_count = reference_citation_count(target) is None and reference_citation_count(source) is not None
+    completed_scope = completed_scope_fields(target, source)
+    count_origin = merge_citation_origins(citation_count_origin(target), citation_count_origin(source), prefer_second=accept_count)
     if source.get("_lineage_runtime_verified") and not target.get("_lineage_runtime_verified"):
         for key in (
             "reference_origin",
@@ -312,8 +350,11 @@ def _merge_reference_fields(target: dict[str, Any], source: dict[str, Any]) -> N
             if _has_reference_value(source.get(key)):
                 target[key] = deepcopy(source[key])
     merge_as_union = {"topic_hits", "discipline_hypotheses", "search_contexts", "search_queries"}
+    preserved = {"research_evidence_scope", "search_contexts", *SCOPE_RESULT_FIELDS} if _preserve_direct_use(target, source) else set()
     for key, value in source.items():
-        if key in {"source_records", "document_parses", "evidence_passages", "field_provenance", "score_status", "score_provenance"}:
+        if key == "abstract" or key in LOCAL_ABSTRACT_FIELDS:
+            continue
+        if key in preserved or key in {*SCORE_FIELDS, "source_records", "document_parses", "evidence_passages", "field_provenance", "score_status", "score_provenance", "score_context_hash"}:
             continue
         if key in merge_as_union and isinstance(value, list):
             current = list(target.get(key) or [])
@@ -325,6 +366,7 @@ def _merge_reference_fields(target: dict[str, Any], source: dict[str, Any]) -> N
         if not _has_reference_value(target.get(key)) and _has_reference_value(value):
             target[key] = deepcopy(value)
 
+    target.update(completed_scope)
     for key in ("evidence_passages",):
         current = list(target.get(key) or [])
         seen = {json.dumps(entry, sort_keys=True, ensure_ascii=False) for entry in current if isinstance(entry, dict)}
@@ -337,24 +379,44 @@ def _merge_reference_fields(target: dict[str, Any], source: dict[str, Any]) -> N
             target[key] = current
 
     statuses = dict(target.get("score_status") or {})
-    source_statuses = source.get("score_status") if isinstance(source.get("score_status"), dict) else {}
+    source_statuses_value = source.get("score_status")
+    source_statuses = source_statuses_value if isinstance(source_statuses_value, dict) else {}
+    accepted_scores = []
     for field in SCORE_FIELDS:
         current = _optional_float(target.get(field))
         incoming = _optional_float(source.get(field))
         if current is None and incoming is not None:
             target[field] = incoming
             statuses[field] = str(source_statuses.get(field) or "computed")
+            accepted_scores.append(field)
+        elif incoming is not None and source_statuses.get(field) == "computed" and statuses.get(field) != "computed":
+            target[field] = incoming
+            statuses[field] = "computed"
+            accepted_scores.append(field)
         elif field not in statuses:
             statuses[field] = str(source_statuses.get(field) or ("computed" if current is not None else "not_evaluated"))
     target["score_status"] = statuses
-    provenance = dict(target.get("score_provenance") or {})
-    provenance.update(source.get("score_provenance") or {})
+    provenance = deepcopy(target.get("score_provenance") or {})
+    incoming_provenance = deepcopy(source.get("score_provenance") or {})
+    if accepted_scores:
+        if not provenance:
+            provenance = incoming_provenance
+            if source.get("score_context_hash"):
+                target["score_context_hash"] = source["score_context_hash"]
+        elif incoming_provenance != provenance:
+            # Partial bundles may come from different policies; keep the
+            # existing bundle origin and bind only newly accepted fields.
+            field_sources = dict(provenance.get("field_sources") or {})
+            for field in accepted_scores:
+                field_sources[field] = deepcopy(incoming_provenance)
+            provenance["field_sources"] = field_sources
     target["score_provenance"] = provenance
 
     for key in ("field_provenance",):
         current = dict(target.get(key) or {})
         for field, origin in (source.get(key) or {}).items():
             current.setdefault(field, origin)
+        current["citation_count"] = count_origin
         target[key] = current
 
 
@@ -448,24 +510,29 @@ def weight_literature_items(items: list[dict[str, Any]], idea: str = "", target_
         )
         overlap = len(idea_terms & item_terms)
         relevance = overlap / max(len(idea_terms), 1)
-        citation_count = int(item.get("citation_count") or 0)
-        citation_authority = min(1.0, citation_count / 300.0)
+        citation_count = reference_citation_count(item)
+        citation_authority = min(1.0, citation_count / 300.0) if citation_count is not None else None
         journal_score, journal_labels = infer_journal_score(str(item.get("publication") or ""))
         venue_bonus = 0.08 if target_journal and target_journal.lower() in str(item.get("publication") or "").lower() else 0.0
-        authority = (0.45 * citation_authority) + (0.55 * journal_score)
+        authority = (0.45 * citation_authority) + (0.55 * journal_score) if citation_authority is not None else journal_score
         citation_weight = min(1.0, (0.55 * relevance) + (0.30 * authority) + venue_bonus + 0.10)
         copied = dict(item)
+        copied["citation_count"] = citation_count
         copied["relevance_score"] = round(relevance, 3)
         copied["authority_score"] = round(authority, 3)
-        copied["citation_authority_score"] = round(citation_authority, 3)
+        copied["citation_authority_score"] = round(citation_authority, 3) if citation_authority is not None else None
         copied["journal_score"] = round(journal_score, 3)
         copied["journal_rank_labels"] = journal_labels
         copied["citation_weight"] = round(citation_weight, 3)
         score_context = {
-            "policy_id": "dpl.reference_ranking.v1",
+            "policy_id": "dpl.reference_ranking.v2",
             "idea": idea,
             "target_journal": target_journal,
             "work_id": copied.get("work_id") or _reference_identity(copied),
+            "citation_count": citation_count,
+            "title": copied.get("title"),
+            "abstract": copied.get("abstract"),
+            "publication": copied.get("publication"),
         }
         copied["score_context_hash"] = "sha256:" + hashlib.sha256(
             json.dumps(score_context, sort_keys=True, ensure_ascii=False).encode("utf-8")
@@ -473,15 +540,20 @@ def weight_literature_items(items: list[dict[str, Any]], idea: str = "", target_
         copied["score_status"] = {
             **dict(copied.get("score_status") or {}),
             **{field: "computed" for field in ("citation_weight", "relevance_score", "authority_score", "citation_authority_score", "journal_score")},
+            **({"citation_weight": "computed_partial", "authority_score": "computed_partial",
+                "citation_authority_score": "not_evaluated"} if citation_authority is None else {}),
         }
         copied["score_provenance"] = {
             **dict(copied.get("score_provenance") or {}),
-            "policy_id": "dpl.reference_ranking.v1",
+            "policy_id": "dpl.reference_ranking.v2",
             "context_hash": copied["score_context_hash"],
-            "computed_from": ["title", "abstract", "publication", "citation_count", "target_journal"],
+            "computed_from": ["title", "abstract", "publication", "target_journal"] + (["citation_count"] if citation_count is not None else []),
+            "missing_inputs": ["citation_count"] if citation_count is None else [],
+            "authority_formula": "0.45 * citation_authority + 0.55 * journal_score" if citation_count is not None else "journal_score (available component only)",
+            "citation_count_observation": citation_count_origin(copied),
         }
         weighted.append(copied)
-    weighted.sort(key=lambda entry: (entry.get("citation_weight", 0), entry.get("citation_count", 0)), reverse=True)
+    weighted.sort(key=lambda entry: (entry.get("citation_weight", 0), reference_citation_count(entry) or 0), reverse=True)
     return weighted
 
 
@@ -527,40 +599,24 @@ def _extract_pdf_text_from_path(path: str, *, max_pages: int = 5, max_chars: int
     return _extract_pdf_text_from_bytes(content, max_pages=max_pages, max_chars=max_chars)
 
 
-def _extract_pdf_text_from_url(url: str, *, timeout: int = 8, max_bytes: int = 8_000_000) -> str:
-    if not url.lower().startswith(("http://", "https://")):
-        return ""
-    try:
-        request = urllib.request.Request(url, headers={"User-Agent": "Draftpaper-loop literature metadata reader"})
-        with urllib.request.urlopen(request, timeout=timeout) as response:
-            content = response.read(max_bytes + 1)
-    except Exception:
-        return ""
-    if len(content) > max_bytes:
-        return ""
-    return _extract_pdf_text_from_bytes(content)
-
-
 def enrich_pdf_text(item: dict[str, Any]) -> dict[str, Any]:
+    """Quick-read a local file selected by the registered source collector."""
     copied = dict(item)
     if copied.get("pdf_text_excerpt"):
         return copied
     text = ""
     if copied.get("pdf_path"):
         text = _extract_pdf_text_from_path(str(copied.get("pdf_path") or ""))
-    if not text and copied.get("pdf_url"):
-        text = _extract_pdf_text_from_url(str(copied.get("pdf_url") or ""))
     if text:
         copied["pdf_text_excerpt"] = text
-        if not copied.get("abstract"):
-            copied["abstract"] = text[:1200]
         copied["pdf_read_status"] = "quick_read"
-    elif copied.get("pdf_url") or copied.get("pdf_path"):
+    elif copied.get("pdf_path"):
         copied["pdf_read_status"] = "pdf_available_unreadable"
     return copied
 
 
 def has_readable_evidence(item: dict[str, Any]) -> bool:
+    item = without_unverified_pdf_abstract(item)
     return bool(
         item.get("abstract")
         or item.get("pdf_text_excerpt")
@@ -634,7 +690,8 @@ def _reference_identity(item: dict[str, Any]) -> str:
 
 def _merge_context_metadata(target: dict[str, Any], source: dict[str, Any]) -> None:
     contexts = list(target.get("search_contexts") or [target.get("search_context") or "idea"])
-    for context in source.get("search_contexts") or [source.get("search_context") or "idea"]:
+    incoming_contexts = [] if _preserve_direct_use(target, source) else source.get("search_contexts") or [source.get("search_context") or "idea"]
+    for context in incoming_contexts:
         clean = str(context).strip().lower()
         if clean and clean not in contexts:
             contexts.append(clean)
@@ -727,9 +784,14 @@ def _year_int(item: dict[str, Any]) -> int | None:
 
 def _rank_for_context(items: list[dict[str, Any]], context: str, query: str, target_journal: str) -> list[dict[str, Any]]:
     weighted = weight_literature_items(items, query, target_journal)
+    supplied_scores = {
+        _reference_identity(item): item
+        for item in items if _optional_float(item.get("citation_weight")) is not None
+    }
     ranked = []
     for item in weighted:
-        copied = dict(item)
+        # Ranking an import is not authorization to replace its score bundle.
+        copied = dict(supplied_scores.get(_reference_identity(item), item))
         copied["context_rank_score"] = copied.get("citation_weight", 0)
         if copied.get("_lineage_runtime_verified"):
             copied["citation_weight"] = round(min(1.0, float(copied.get("citation_weight") or 0) + 0.18), 3)
@@ -737,7 +799,7 @@ def _rank_for_context(items: list[dict[str, Any]], context: str, query: str, tar
         copied["search_context"] = context
         copied["search_query"] = copied.get("search_query") or query
         ranked.append(copied)
-    ranked.sort(key=lambda entry: (entry.get("context_rank_score", 0), entry.get("citation_count", 0)), reverse=True)
+    ranked.sort(key=lambda entry: (entry.get("context_rank_score", 0), reference_citation_count(entry) or 0), reverse=True)
     return ranked
 
 
@@ -792,7 +854,8 @@ def select_references_by_context(
             if item.get("_lineage_runtime_verified") or item.get("user_confirmed"):
                 filtered.append(item)
                 continue
-            canonical = item.get("canonical_identity") if isinstance(item.get("canonical_identity"), dict) else {}
+            canonical_value = item.get("canonical_identity")
+            canonical = canonical_value if isinstance(canonical_value, dict) else {}
             if canonical.get("status") == "verified":
                 filtered.append(item)
                 continue
@@ -881,7 +944,10 @@ def select_references_by_context(
 def generate_bibtex(items: list[dict[str, Any]]) -> str:
     entries = []
     for item in items:
-        entry_type = "article" if item.get("publication") else "misc"
+        supplied_type = str(item.get("bibtex_entry_type") or "")
+        entry_type = supplied_type if re.fullmatch(r"[a-z]+", supplied_type) else (
+            "article" if item.get("publication") else "misc"
+        )
         fields = {
             "title": item.get("title", ""),
             "author": " and ".join(item.get("authors") or []) or "Unknown Author",
@@ -894,6 +960,13 @@ def generate_bibtex(items: list[dict[str, Any]]) -> str:
             "doi": item.get("doi", ""),
             "url": item.get("url", ""),
         }
+        if supplied_type == entry_type:
+            fields.update({
+                "booktitle": item.get("booktitle", ""),
+                "eprint": item.get("eprint", ""),
+                "archivePrefix": item.get("archive_prefix", ""),
+                "primaryClass": item.get("primary_class", ""),
+            })
         populated_fields = [
             f"  {name} = {{{_escape_bibtex_value(value)}}}"
             for name, value in fields.items()
@@ -927,6 +1000,8 @@ def infer_claim(item: dict[str, Any]) -> str:
 
 
 def infer_evidence_summary(item: dict[str, Any]) -> str:
+    if local_abstract_pending(item):
+        return ""
     fallback = f"{item.get('title', 'This source')} provides relevant context for the proposed study."
     return _first_sentence(str(item.get("abstract") or ""), fallback)
 
@@ -948,6 +1023,8 @@ def _pick_sentences(text: str, keywords: list[str], fallback: str, limit: int = 
 
 
 def analyze_reference_item(item: dict[str, Any]) -> dict[str, str]:
+    if local_abstract_pending(item):
+        return {"read_status": "awaiting_material"}
     title = item.get("title") or "this paper"
     abstract = item.get("abstract") or item.get("pdf_text_excerpt") or ""
     return {
@@ -992,6 +1069,44 @@ def analyze_reference_item(item: dict[str, Any]) -> dict[str, str]:
     }
 
 
+def _bind_generated_reference_summaries(project: Path, items: list[dict[str, Any]]) -> None:
+    """Bind only newly generated basic summaries; never upgrade existing prose."""
+    from .document_parse_binding import parse_storage_key
+    from .literature_analysis_dependencies import prepare_analysis_binding
+    from .literature_read_policy import readable_literature_items
+
+    readable = readable_literature_items(project, items)
+    snapshot = {
+        "schema_version": "dpl.shared_literature_snapshot.v1", "status": "available",
+        "project_id": load_project(project).metadata["project_id"], "scope": "candidates", "items": readable,
+    }
+    originals = {item["work_id"]: item for item in items}
+    for item in readable:
+        original = originals[item["work_id"]]
+        if (original.get("deep_summary") or original.get("analysis_bindings") or item.get("evidence_access") == "metadata_only"
+                or item.get("basic_analysis_state") == "stale" or local_abstract_pending(item)):
+            continue
+        analysis = analyze_reference_item(item)
+        dependencies = {}
+        for name in analysis:
+            fields = {"abstract"}
+            if not item.get("abstract"):
+                fields.add("pdf_text_excerpt")
+            if name in {"research_question", "scientific_results"}:
+                fields.add("title")
+            if name == "read_status":
+                fields = {"pdf_read_status"}
+            elif name == "pdf_excerpt":
+                fields = {"pdf_text_excerpt"}
+            refs = [{"kind": "field", "work_id": item["work_id"], "field": field} for field in sorted(fields)]
+            if "pdf_text_excerpt" in fields and item.get("pdf_text_excerpt"):
+                refs.extend({"kind": "parse", "work_id": item["work_id"], "parse_key": parse_storage_key(receipt)} for receipt in item.get("document_parses") or [])
+            dependencies[name] = refs
+        packet = prepare_analysis_binding(snapshot, work_id=item["work_id"], summary_field="deep_summary", analysis=analysis, dependencies=dependencies)
+        original["deep_summary"] = analysis
+        original["analysis_bindings"] = {"deep_summary": [packet]}
+
+
 def synthesize_cross_literature(items: list[dict[str, Any]]) -> dict[str, str]:
     summaries = [item.get("deep_summary") or {} for item in items]
 
@@ -1018,6 +1133,10 @@ def citation_evidence_rows(items: list[dict[str, Any]]) -> list[dict[str, str]]:
         "discussion": 3,
     }
     for item in items:
+        if item.get("local_abstract_status") and item.get("current_project_use") == "retain_only":
+            continue
+        if local_abstract_pending(item):
+            continue
         contexts = item.get("search_contexts") or [item.get("search_context") or "idea"]
         # Retained references must remain usable during Discussion writing.  The
         # citation audit loop is intended to narrow claims and move citations, not
@@ -1025,6 +1144,9 @@ def citation_evidence_rows(items: list[dict[str, Any]]) -> list[dict[str, str]]:
         # generated for the final interpretive section.
         normalized_contexts = {str(context_value or "idea").lower() for context_value in contexts}
         normalized_contexts.add("discussion")
+        method_only = item.get("research_evidence_scope") == METHOD
+        if method_only:
+            normalized_contexts = {"methods"}
         ordered_contexts = sorted(normalized_contexts, key=lambda value: (context_order.get(value, 99), value))
         for context in ordered_contexts:
             section = {
@@ -1035,11 +1157,11 @@ def citation_evidence_rows(items: list[dict[str, Any]]) -> list[dict[str, str]]:
                 "data": "data",
                 "methods": "methods",
             }.get(context, "introduction")
-            citation_role = _citation_role(item, context)
+            citation_role = "method_or_tool_background" if method_only else _citation_role(item, context)
             rows.append({
                 "citation_key": item["bibtex_key"],
                 "section": section,
-                "claim": infer_claim(item),
+                "claim": "Method background only; not empirical evidence for this project." if method_only else infer_claim(item),
                 "evidence_summary": str(item.get("evidence_notes") or infer_evidence_summary(item)),
                 "source": str(item.get("source") or "unknown"),
                 "doi": str(item.get("doi") or ""),
@@ -1158,21 +1280,98 @@ def _display_score(item: dict[str, Any], field: str) -> str:
 
 
 def write_literature_html_summaries(references_dir: Path, items: list[dict[str, Any]]) -> list[str]:
+    from .literature_read_policy import literature_read_projections
+
+    # Legacy operational lists may predate work_id; derive a read-only identity
+    # without changing their citation keys or promoting scientific status.
+    readable_inputs = [{**item, "work_id": canonical_work_id(item)} for item in items]
+    _, review_items = literature_read_projections(references_dir.parent, readable_inputs, include_review=True)
+    return _render_literature_html_summaries(references_dir, review_items)
+
+
+@literature_write
+def refresh_committed_literature_views(project: str | Path) -> dict[str, Any]:
+    """Refresh presentation after a metadata-only change, without replacing library facts."""
+    from .literature_repository import read_literature_review_snapshot
+    from .literature_review_html import render_literature_review
+    from .literature_review_localization import apply_display_translations, read_display_translations
+    from .literature_review_model import build_review_model_from_snapshot
+
+    root = load_project(project).path
+    snapshot = read_literature_review_snapshot(root)
+    if snapshot["status"] != "available":
+        raise ValueError("A committed literature library is required to refresh both reading views")
+    model = build_review_model_from_snapshot(snapshot)
+    translations = read_display_translations(root)
+    if translations:
+        model = apply_display_translations(model, translations)
+    report: dict[str, Any] = {}
+    render_literature_review(root / "references", model, source_items=snapshot["items"],
+                             translations=translations, publication_report=report)
+    _render_literature_html_summaries(root / "references", snapshot["items"], display_only=True,
+                                     reading=report["reading"], review_model=model)
+    manifest = _write_literature_output_manifest(root / "references", snapshot["snapshot_hash"])
+    return {"review_publication": report, "output_manifest": manifest}
+
+
+def _render_literature_html_summaries(
+    references_dir: Path, readable_items: list[dict[str, Any]], *,
+    display_only: bool = False, reading: Mapping[str, Any] | None = None,
+    review_model: Mapping[str, Any] | None = None,
+) -> list[str]:
+    """Render this transaction's already permission-filtered material view."""
     from .literature_html import render_literature_html
-    from .literature_teaching_corpus import TEACHING_CORPUS_PATH, write_literature_teaching_corpus
+    from .literature_teaching_corpus import TEACHING_CORPUS_PATH, build_literature_teaching_corpus, write_literature_teaching_corpus
 
     # A confirmed corpus is the publication boundary for both the summary
     # index and downstream learning.  When an older workflow has not yet
     # reached confirmation, retain its broad operational index but label it as
     # non-teaching material; do not silently publish an empty index.
-    corpus = write_literature_teaching_corpus(references_dir.parent)
-    output_items = _items_for_literature_summary_projection(items, corpus)
+    corpus = (build_literature_teaching_corpus if display_only else write_literature_teaching_corpus)(references_dir.parent)
+    output_items = _items_for_literature_summary_projection(readable_items, corpus)
+    localized_analysis = {
+        row["work_id"]: row["content"] for row in (review_model or {}).get("items", [])
+        if row["states"]["analysis"] != "blocked"
+    } if (review_model or {}).get("localization", {}).get("applied_count") else {}
     outputs = render_literature_html(
         references_dir,
         output_items,
         corpus_manifest=corpus,
+        reading=reading,
+        localized_analysis=localized_analysis,
     )
-    return [*outputs, TEACHING_CORPUS_PATH]
+    return outputs if display_only else [*outputs, TEACHING_CORPUS_PATH]
+
+
+def _matches_summary_navigation_work(item: Mapping[str, Any], work: Mapping[str, Any]) -> bool:
+    """Match navigation only; never rewrite or alias scientific identities.
+
+    The bibliography registry predates title/author/year identities and hashes
+    DOI-less titles. Bridge that representation only with the same title hash,
+    nonempty year and exact nonempty source URL. A title/key alone is not enough.
+    """
+    item_id = canonical_work_id(dict(item))
+    work_id = str(work.get("canonical_work_id") or "")
+    if item_id == work_id:
+        return True
+    if not item_id.startswith("title:") or not re.fullmatch(r"title:[0-9a-f]{20}", work_id):
+        return False
+    from .bibliography import _title_identity
+
+    title = _title_identity(item.get("title"))
+    work_title = _title_identity(work.get("title"))
+    identifiers = work.get("identifiers") or {}
+    strong_ids = (*IDENTIFIER_FIELDS, "doi_normalized", "arxiv", "isbn")
+    if not isinstance(identifiers, Mapping) or any(identifiers.get(key) or item.get(key) for key in strong_ids):
+        return False
+    year = str(item.get("year") or "").strip()
+    url = str(item.get("url") or "").strip()
+    return bool(
+        title and title == work_title
+        and work_id == "title:" + hashlib.sha256(title.encode()).hexdigest()[:20]
+        and year and year == str(work.get("year") or "").strip()
+        and url and url == str(identifiers.get("url") or "").strip()
+    )
 
 
 def _items_for_literature_summary_projection(
@@ -1189,7 +1388,24 @@ def _items_for_literature_summary_projection(
     """
 
     if str(corpus.get("corpus_status") or "") != "confirmed":
-        return items
+        # Keep the operational collection and display order, but bind each
+        # registered work to the same explicit destination the corpus exports.
+        # An alphabetic corpus order can differ from acquisition/display order.
+        by_key = {
+            str(work.get("citation_key") or ""): work
+            for work in corpus.get("accepted_works") or ()
+            if isinstance(work, Mapping)
+        }
+        projected = []
+        for item in items:
+            value = dict(item)
+            value.pop("summary_detail_path", None)
+            key = str(item.get("bibtex_key") or item.get("citation_key") or "")
+            work = by_key.get(key)
+            if work and _matches_summary_navigation_work(item, work):
+                value["summary_detail_path"] = str(work.get("summary_detail_path") or "")
+            projected.append(value)
+        return projected
     by_key = {
         str(item.get("bibtex_key") or item.get("citation_key") or "").strip(): item
         for item in items
@@ -1313,8 +1529,9 @@ def _legacy_html_summary_renderer(
         field_provenance = json.dumps(item.get("field_provenance") or {}, ensure_ascii=False, sort_keys=True)
         parse_receipts = json.dumps(item.get("document_parses") or [], ensure_ascii=False, sort_keys=True)
         parse_route = "n/a"
-        if item.get("document_parses") and isinstance(item.get("document_parses")[0], dict):
-            parse_route = str(item.get("document_parses")[0].get("route") or item.get("document_parses")[0].get("parser") or "n/a")
+        document_parses = item.get("document_parses") or []
+        if document_parses and isinstance(document_parses[0], dict):
+            parse_route = str(document_parses[0].get("route") or document_parses[0].get("parser") or "n/a")
         filename = f"{index:02d}_{_safe_filename(item.get('bibtex_key', ''), 'paper')}.html"
         relative = f"references/literature_summaries/{filename}"
         html = f"""<!doctype html>
@@ -1383,7 +1600,7 @@ def _legacy_html_summary_renderer(
 </body>
 </html>
 """
-        (summary_dir / filename).write_text(html, encoding="utf-8")
+        atomic_write_text(summary_dir / filename, html)
         output_files.append(relative)
         index_rows.append(
             f"<tr data-source-categories=\"{escape('|'.join(source_categories))}\"><td>{index}</td><td><a href=\"{escape(filename)}\">{escape(item.get('title') or '')}</a></td>"
@@ -1429,28 +1646,45 @@ function filterSources() {{
 <thead><tr><th>#</th><th>Title</th><th>Citation key</th><th>Source categories</th><th>Origin</th><th>Zotero collection</th><th>Local locator</th><th>File ID</th><th>Metadata</th><th>PDF/parser</th><th>Parser route</th><th>Candidate state</th><th>GitHub/Zenodo code sources</th><th>Context</th><th>Search query</th><th>Query ID</th><th>Combination</th><th>Retention</th><th>Citation weight</th><th>Relevance</th><th>Journal authority</th></tr></thead>
 <tbody>
 """ + "\n".join(index_rows) + "\n</tbody></table>\n</body>\n</html>\n"
-    (summary_dir / "index.html").write_text(index_html, encoding="utf-8")
+    atomic_write_text(summary_dir / "index.html", index_html)
     return ["references/literature_summaries/index.html", *output_files]
 
 
 def _write_citation_evidence(path: Path, rows: list[dict[str, str]]) -> None:
     fieldnames = ["citation_key", "section", "claim", "evidence_summary", "source", "doi", "url", "citation_role", "data_citation_requirement"]
-    with path.open("w", encoding="utf-8", newline="") as handle:
-        writer = csv.DictWriter(handle, fieldnames=fieldnames)
-        writer.writeheader()
-        writer.writerows(rows)
+    handle = io.StringIO(newline="")
+    writer = csv.DictWriter(handle, fieldnames=fieldnames)
+    writer.writeheader()
+    writer.writerows(rows)
+    atomic_write_text(path, handle.getvalue())
 
 
 def _load_existing_literature_items(references_dir: Path) -> list[dict[str, Any]]:
     path = references_dir / "literature_items.json"
+    registry_path = references_dir / "literature_work_registry.json"
+    registry = None
+    if registry_path.is_file():
+        from .literature_repository import _read_registry_file
+
+        registry = _read_registry_file(registry_path)
     if not path.is_file():
+        if registry is not None:
+            return [deepcopy(entry["record"]) for entry in registry["records"]]
         return []
     try:
         payload = json.loads(path.read_text(encoding="utf-8-sig"))
-    except (OSError, json.JSONDecodeError):
-        return []
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ValueError("Cannot read literature_items.json; repair the existing library before updating it.") from exc
     raw_items = payload.get("items", payload) if isinstance(payload, dict) else payload
-    return [item for item in raw_items if isinstance(item, dict) and str(item.get("title") or "").strip()] if isinstance(raw_items, list) else []
+    if not isinstance(raw_items, list) or any(not isinstance(item, dict) or not str(item.get("title") or "").strip() for item in raw_items):
+        raise ValueError("Invalid literature_items.json records; refusing to treat the existing library as empty.")
+    if registry is not None:
+        canonical = [deepcopy(entry["record"]) for entry in registry["records"]]
+        # Exact committed projections need no reinterpretation by newer policies.
+        if raw_items != canonical and normalize_reference_items(raw_items) != canonical:
+            raise ValueError("Literature compatibility projection conflicts with the authoritative registry; repair explicitly before updating.")
+        return canonical
+    return raw_items
 
 
 def _snapshot_input_item(item: dict[str, Any]) -> dict[str, Any]:
@@ -1458,6 +1692,7 @@ def _snapshot_input_item(item: dict[str, Any]) -> dict[str, Any]:
     value = deepcopy(item)
     value.pop("snapshot_hash", None)
     value.pop("_snapshot_hash", None)
+    value.pop("_lineage_runtime_verified", None)
     return value
 
 
@@ -1489,7 +1724,7 @@ def _file_sha256(path: Path) -> str:
 def _snapshot_bound_items(items: list[dict[str, Any]], snapshot_hash: str) -> list[dict[str, Any]]:
     return [
         {
-            **deepcopy(item),
+            **{key: deepcopy(value) for key, value in item.items() if key != "_lineage_runtime_verified"},
             "snapshot_hash": snapshot_hash,
         }
         for item in items
@@ -1518,7 +1753,7 @@ def _inject_snapshot_meta(path: Path, snapshot_hash: str) -> None:
     elif path.suffix.lower() == ".bib":
         text = re.sub(r"(?m)^% Draftpaper-literature-snapshot:\s*.*\n?", "", text)
         text = f"% Draftpaper-literature-snapshot: {snapshot_hash}\n{text}"
-    path.write_text(text, encoding="utf-8")
+    atomic_write_text(path, text)
 
 
 def _snapshot_payload(references_dir: Path) -> dict[str, Any]:
@@ -1549,6 +1784,8 @@ def _write_citation_evidence_snapshot(references_dir: Path, snapshot_hash: str) 
 
 
 def _literature_output_paths(references_dir: Path) -> list[Path]:
+    from .literature_reading_plan import READING_BATCH_PATH
+
     fixed = [
         references_dir / "literature_snapshot.json",
         references_dir / "literature_items.json",
@@ -1561,6 +1798,10 @@ def _literature_output_paths(references_dir: Path) -> list[Path]:
         references_dir / "reference_registry.json",
         references_dir / "bibliography_contract.json",
         references_dir / "literature_summaries" / "index.html",
+        references_dir / "review" / "model.json",
+        references_dir / "review" / "index.html",
+        references_dir / "review" / "recovered_reading.json",
+        references_dir.parent / READING_BATCH_PATH,
         references_dir / "literature_teaching_corpus_manifest.json",
     ]
     details = sorted(
@@ -1605,40 +1846,103 @@ def _write_reference_projection_bundle(
     snapshot_hash: str,
     query: str = "",
     snapshot_payload: dict[str, Any] | None = None,
+    review_migration: bool = False,
+    defer_summaries: bool = False,
+    attachment_read_budget: int | None = None,
+    reading_plan: ReadingPlanRequest | None = None,
+    record_reading_plan: bool = False,
 ) -> dict[str, Any]:
     """Write every literature projection from one immutable snapshot identity."""
     references_dir.mkdir(parents=True, exist_ok=True)
     bound_items = _snapshot_bound_items(items, snapshot_hash)
     payload = dict(_snapshot_payload(references_dir))
     payload.update(snapshot_payload or {})
+    work_ids = [str(item.get("work_id") or "") for item in bound_items]
     payload.update({
         "schema_version": "dpl.literature_snapshot.v2",
         "snapshot_hash": snapshot_hash,
         "item_count": len(bound_items),
-        "work_ids": [str(item.get("work_id") or "") for item in bound_items],
+        "work_ids": work_ids,
+        # Legacy discovery inventory, not the separately reviewed admission membership.
+        "active_work_ids": work_ids,
     })
     _write_json(references_dir / "literature_snapshot.json", payload)
     _write_json(references_dir / "literature_items.json", bound_items)
     _inject_snapshot_meta(references_dir / "library.bib", snapshot_hash) if (references_dir / "library.bib").is_file() else None
-    (references_dir / "library.bib").write_text(
+    atomic_write_text(references_dir / "library.bib",
         f"% Draftpaper-literature-snapshot: {snapshot_hash}\n{generate_bibtex(bound_items)}",
-        encoding="utf-8",
     )
     _write_citation_evidence(references_dir / "citation_evidence.csv", citation_evidence_rows(bound_items))
     _write_citation_evidence_snapshot(references_dir, snapshot_hash)
-    review_notes = literature_review_notes(bound_items, query=query)
+    from .literature_read_policy import REVIEW_INPUT_CONTRACT, literature_read_projections
+
+    evidence_items, review_items = literature_read_projections(
+        references_dir.parent, bound_items, attachment_read_budget=attachment_read_budget, include_review=True
+    )
+    review_notes = literature_review_notes(evidence_items, query=query)
     _inject_snapshot_meta(references_dir / "literature_review_notes.md", snapshot_hash) if (references_dir / "literature_review_notes.md").is_file() else None
-    (references_dir / "literature_review_notes.md").write_text(review_notes, encoding="utf-8")
+    atomic_write_text(references_dir / "literature_review_notes.md", review_notes)
     _inject_snapshot_meta(references_dir / "literature_review_notes.md", snapshot_hash)
     write_html_report(references_dir / "literature_review_notes.html", review_notes, title="Literature Review Notes")
     _inject_snapshot_meta(references_dir / "literature_review_notes.html", snapshot_hash)
-    html_outputs = write_literature_html_summaries(references_dir, bound_items)
-    return {"items": bound_items, "html_outputs": html_outputs, "snapshot_hash": snapshot_hash}
+    from .literature_repository import build_literature_registry
+    from .literature_review_model import build_review_model_from_snapshot
+    from .literature_review_html import render_literature_review
+
+    registry = build_literature_registry(bound_items)
+    from .literature_membership import apply_membership_states, literature_membership
+
+    membership = literature_membership(references_dir.parent, project_id=str(load_project(references_dir.parent).metadata.get("project_id") or ""), items=bound_items)
+    apply_membership_states(review_items, membership, root=references_dir.parent)
+    # Pure construction uses this transaction's fixed candidate inputs. Public
+    # consumers still require a complete, verified commit through the reader.
+    review = build_review_model_from_snapshot({
+        "schema_version": REVIEW_INPUT_CONTRACT,
+        "producer": "Draftpaper-loop",
+        "project_id": load_project(references_dir.parent).metadata.get("project_id"),
+        "scope": "candidates",
+        "status": "available",
+        "registry_hash": registry["registry_hash"],
+        "snapshot_hash": snapshot_hash,
+        "membership": membership,
+        "items": review_items,
+    })
+    from .literature_review_localization import apply_display_translations, read_display_translations
+
+    translations = read_display_translations(references_dir.parent)
+    if translations:
+        review = apply_display_translations(review, translations)
+    publication: dict[str, Any] = {}
+    html_outputs = render_literature_review(
+        references_dir, review, allow_migration=review_migration, source_items=review_items,
+        stored_items=bound_items, translations=translations, publication_report=publication, reading_plan=reading_plan,
+        record_reading_plan=record_reading_plan,
+    )
+    if not defer_summaries:
+        html_outputs.extend(_render_literature_html_summaries(
+            references_dir, review_items, reading=publication.get("reading"), review_model=review,
+        ))
+    return {"items": bound_items, "review_items": review_items, "html_outputs": html_outputs,
+            "snapshot_hash": snapshot_hash, "review_publication": publication, "review_model": review}
 
 
-def refresh_reference_outputs(project: str | Path, *, query: str | None = None) -> dict[str, Any]:
+@literature_write
+def refresh_reference_outputs(
+    project: str | Path, *, query: str | None = None, attachment_read_budget: int | None = None,
+    reading_plan: str | None = None, record_reading_plan: bool = False,
+) -> dict[str, Any]:
     """Rebuild all literature projections after a parse bind or direct registry repair."""
+    from .literature_attachment_integrity import attachment_read_budget as validate_read_budget
+
+    budget = validate_read_budget(attachment_read_budget)
     state = load_project(project)
+    if record_reading_plan and reading_plan is None:
+        raise ValueError("--record-reading-plan requires an explicit --reading-plan")
+    plan = None
+    if reading_plan is not None:
+        from .literature_reading_plan import load_reading_plan
+
+        plan = load_reading_plan(state.path, reading_plan)
     references_dir = state.path / "references"
     items = normalize_reference_items(_load_existing_literature_items(references_dir))
     search_queries = _snapshot_payload(references_dir)
@@ -1655,26 +1959,37 @@ def refresh_reference_outputs(project: str | Path, *, query: str | None = None) 
         snapshot_hash=snapshot_hash,
         query=query if query is not None else str(query_payload.get("idea") or ""),
         snapshot_payload=snapshot_payload,
+        defer_summaries=True,
+        attachment_read_budget=budget,
+        reading_plan=plan,
+        record_reading_plan=record_reading_plan,
     )
     from .bibliography import build_reference_registry
     from .literature_repository import write_literature_registry
 
     build_reference_registry(state.path)
     registry = write_literature_registry(state.path, result["items"])
-    html_outputs = write_literature_html_summaries(references_dir, result["items"])
+    html_outputs = [*result["html_outputs"], *_render_literature_html_summaries(
+        references_dir, result["review_items"], reading=result["review_publication"].get("reading"),
+        review_model=result["review_model"],
+    )]
     _set_reference_manifest_outputs(state.path)
     manifest = _write_literature_output_manifest(references_dir, snapshot_hash)
     return {
         "status": "refreshed",
         "project_path": str(state.path),
         "item_count": len(result["items"]),
+        "review_index": str(references_dir / "review/index.html"),
+        "detail_index": str(references_dir / "literature_summaries/index.html"),
         "snapshot_hash": snapshot_hash,
         "registry": registry,
         "manifest": manifest,
+        "review_publication": result["review_publication"],
         "outputs": REFERENCE_OUTPUTS + [item for item in html_outputs if item not in REFERENCE_OUTPUTS],
     }
 
 
+@literature_write
 def write_reference_outputs(
     project: str | Path,
     items: list[dict[str, Any]],
@@ -1682,6 +1997,7 @@ def write_reference_outputs(
     query: str = "",
     search_queries: dict[str, Any] | None = None,
     limit: int = MAX_REFERENCE_ITEMS,
+    openalex_rediscoveries: list[OpenAlexRediscovery] | None = None,
 ) -> dict[str, Any]:
     """Write reference projections while preserving the current snapshot by default."""
     state = load_project(project)
@@ -1691,12 +2007,10 @@ def write_reference_outputs(
     project_text = " ".join([state.metadata.get("idea", ""), state.metadata.get("field", ""), query])
     active_search_queries = search_queries or {"idea": query}
     merge_mode = str(active_search_queries.get("merge_mode") or "augment").strip().lower()
-    baseline = _load_existing_literature_items(references_dir) if merge_mode != "replace" else []
-    fetch_pipeline = (
-        active_search_queries.get("paper_fetch_pipeline")
-        if isinstance(active_search_queries.get("paper_fetch_pipeline"), dict)
-        else {}
-    )
+    existing_items = _load_existing_literature_items(references_dir)
+    baseline = existing_items if merge_mode != "replace" else []
+    fetch_pipeline_value = active_search_queries.get("paper_fetch_pipeline")
+    fetch_pipeline = fetch_pipeline_value if isinstance(fetch_pipeline_value, dict) else {}
     quarantined_work_ids = {
         str(value)
         for value in fetch_pipeline.get("quarantined_work_ids") or []
@@ -1705,6 +2019,7 @@ def write_reference_outputs(
     baseline_quarantined = [item for item in baseline if canonical_work_id(item) in quarantined_work_ids]
     if quarantined_work_ids:
         baseline = [item for item in baseline if canonical_work_id(item) not in quarantined_work_ids]
+    openalex_reports = apply_openalex_rediscoveries(baseline, openalex_rediscoveries or [])
     candidates = list(items or [])
     baseline_keys = {_reference_identity(item) for item in baseline if _reference_identity(item)}
     rejected: list[dict[str, Any]] = []
@@ -1749,7 +2064,7 @@ def write_reference_outputs(
         target_journal=state.metadata.get("target_journal", ""),
         limit=selection_limit,
     )
-    normalized = [enrich_pdf_text(item) for item in normalized]
+    # A locator is not permission to acquire or parse material during projection.
     normalized_keys = {_reference_identity(item) for item in normalized if _reference_identity(item)}
     for item in baseline:
         key = _reference_identity(item)
@@ -1761,17 +2076,7 @@ def write_reference_outputs(
         for item in normalized
         if has_readable_evidence(item) or _is_zotero_reference(item) or _is_user_curated_reference(item) or _reference_identity(item) in baseline_keys
     ]
-    normalized = [
-        {
-            **item,
-            "deep_summary": (
-                analyze_reference_item(item)
-                if not isinstance(item.get("deep_summary"), dict) or not item.get("deep_summary") or item.get("document_parses")
-                else item.get("deep_summary")
-            ),
-        }
-        for item in normalized
-    ]
+    _bind_generated_reference_summaries(state.path, normalized)
     # M0 is a no-loss release: an existing computed score is authoritative for
     # an augment operation. Re-ranking is a later, explicit score-contract
     # change and must not happen as a side effect of adding a PDF/source.
@@ -1791,9 +2096,12 @@ def write_reference_outputs(
         if isinstance(previous.get("score_status"), dict):
             item["score_status"] = {
                 **dict(item.get("score_status") or {}),
-                **dict(previous.get("score_status") or {}),
+                **{field: status for field, status in previous["score_status"].items()
+                   if _optional_float(previous.get(field)) is not None
+                   and (status in {"computed", "computed_partial"}
+                        or (item.get("score_status") or {}).get(field) not in {"computed", "computed_partial"})},
             }
-        if isinstance(previous.get("score_provenance"), dict):
+        if isinstance(previous.get("score_provenance"), dict) and previous.get("score_provenance"):
             item["score_provenance"] = deepcopy(previous["score_provenance"])
         if previous.get("score_context_hash"):
             item["score_context_hash"] = previous["score_context_hash"]
@@ -1805,8 +2113,6 @@ def write_reference_outputs(
         "item_count": len(normalized),
         "baseline_count": len(baseline),
         "incoming_count": len(candidates),
-        "work_ids": [canonical_work_id(item) for item in normalized if canonical_work_id(item)],
-        "active_work_ids": [canonical_work_id(item) for item in normalized if canonical_work_id(item)],
         "identity_candidate_set_hash": fetch_pipeline.get("identity_candidate_set_hash"),
         "query_contract_hash": fetch_pipeline.get("query_contract_hash"),
         "fetch_policy_hash": fetch_pipeline.get("policy_hash"),
@@ -1826,9 +2132,8 @@ def write_reference_outputs(
         "quarantined_baseline_work_ids": sorted(canonical_work_id(item) for item in baseline_quarantined),
         "snapshot_hash": snapshot_hash,
     })
-    (references_dir / "literature_candidates.jsonl").write_text(
+    atomic_write_text(references_dir / "literature_candidates.jsonl",
         "\n".join(json.dumps(item, ensure_ascii=False, sort_keys=True) for item in candidates) + ("\n" if candidates else ""),
-        encoding="utf-8",
     )
     _write_json(references_dir / "literature_rejection_report.json", {
         "schema_version": "dpl.literature_rejection_report.v1",
@@ -1848,6 +2153,7 @@ def write_reference_outputs(
         snapshot_hash=snapshot_hash,
         query=query,
         snapshot_payload=snapshot_payload,
+        defer_summaries=True,
     )
     normalized = projection["items"]
     html_outputs = projection["html_outputs"]
@@ -1863,17 +2169,24 @@ def write_reference_outputs(
     from .literature_repository import write_literature_registry
 
     registry = write_literature_registry(state.path, normalized)
-    html_outputs = write_literature_html_summaries(references_dir, normalized)
+    html_outputs = [*html_outputs, *_render_literature_html_summaries(
+        references_dir, projection["review_items"], reading=projection["review_publication"].get("reading"),
+        review_model=projection["review_model"],
+    )]
     _set_reference_manifest_outputs(state.path)
     output_manifest = _write_literature_output_manifest(references_dir, snapshot_hash)
     return {
         "status": "written",
         "project_path": str(state.path),
         "item_count": len(normalized),
+        "review_index": str(references_dir / "review/index.html"),
+        "detail_index": str(references_dir / "literature_summaries/index.html"),
+        **({"openalex_rediscoveries": openalex_reports} if openalex_reports else {}),
         "bibliography": bibliography,
         "registry": registry,
         "snapshot_hash": snapshot_hash,
         "output_manifest": output_manifest,
+        "review_publication": projection["review_publication"],
         "outputs": REFERENCE_OUTPUTS + [item for item in html_outputs if item not in REFERENCE_OUTPUTS] + [
             "references/literature_candidates.jsonl",
             "references/literature_relevance_report.json",

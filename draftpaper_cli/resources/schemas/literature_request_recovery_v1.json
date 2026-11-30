@@ -1,0 +1,24 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "dpl.literature_request_recovery.v1",
+  "title": "Hash-bound material retry authorization, not scientific approval",
+  "type": "object",
+  "required": ["schema_version", "project_id", "request_id", "packet_hash", "action", "status", "before_sha256", "after_sha256", "previous_status", "previous_phase", "attempt", "created_at", "acknowledge_duplicate_risk"],
+  "properties": {
+    "schema_version": {"const": "dpl.literature_request_recovery.v1"},
+    "project_id": {"type": "string", "minLength": 1},
+    "request_id": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+    "packet_hash": {"type": "string", "pattern": "^sha256:[a-f0-9]{64}$"},
+    "action": {"const": "retry"},
+    "status": {"enum": ["prepared", "applied"]},
+    "before_sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+    "after_sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+    "previous_status": {"enum": ["failed", "awaiting_user", "outcome_unknown"]},
+    "previous_phase": {"enum": ["claimed", "executing", "remote_dispatched", "remote_completed", "finished"]},
+    "attempt": {"type": "integer", "minimum": 1, "maximum": 2},
+    "created_at": {"type": "number"},
+    "acknowledge_duplicate_risk": {"type": "boolean"}
+  },
+  "allOf": [{"if": {"properties": {"previous_status": {"const": "outcome_unknown"}}}, "then": {"properties": {"acknowledge_duplicate_risk": {"const": true}}}}],
+  "additionalProperties": false
+}

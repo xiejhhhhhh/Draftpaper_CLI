@@ -107,25 +107,26 @@ class OrchestratorError(RuntimeError):
 
 
 def _governance_snapshot(project: str | Path) -> dict[str, Any]:
-    """Return the shared governance decision without allowing audit failure to certify release."""
-    try:
-        from .governance_contract import evaluate_governance
-
-        return evaluate_governance(project, purpose="audit")
-    except Exception as exc:
-        return {
-            "schema_version": "dpl.evidence_governance_report.v1",
-            "status": "error",
-            "error": f"{type(exc).__name__}: {exc}",
-            "action_eligibility": {
-                "allow_edit": True,
-                "allow_preview": True,
-                "allow_promote": False,
-                "allow_close": False,
-                "allow_release": False,
-                "blocking_finding_ids": ["governance_evaluation_error"],
-            },
-        }
+    """A progress query is not a current full governance certificate."""
+    return {
+        "schema_version": "dpl.evidence_governance_report.v1",
+        "status": "not_evaluated",
+        "verification_scope": "status_without_literature_material",
+        "verification_complete": False,
+        "reason": "Status does not verify literature body bytes or full governance; run the explicit audit before promotion or release.",
+        "next_verification": {
+            "command": "audit-evidence-governance",
+            "cli": f"python -m draftpaper_cli.cli audit-evidence-governance --project {_quote(Path(project))} --purpose audit",
+        },
+        "action_eligibility": {
+            "allow_edit": True,
+            "allow_preview": True,
+            "allow_promote": False,
+            "allow_close": False,
+            "allow_release": False,
+            "blocking_finding_ids": ["full_governance_not_evaluated_by_status"],
+        },
+    }
 
 
 def _stage_declared_outputs_current(project_path: Path, stage: str) -> bool:
@@ -1376,6 +1377,14 @@ def _legacy_core_checkpoint_status(
 
 def status_project(project: str | Path) -> dict[str, Any]:
     """Return pipeline status, passport state, and the next CLI action."""
+    result = _status_project(project)
+    result["verification_scope"] = "status_without_literature_material"
+    result["verification_complete"] = False
+    result["release_eligible"] = False
+    return result
+
+
+def _status_project(project: str | Path) -> dict[str, Any]:
     state = load_project(project)
     literature_provider_status = str(
         _read_report(state.path, "references/literature_provider_report.json").get("status") or "not_run"
@@ -1383,7 +1392,7 @@ def status_project(project: str | Path) -> dict[str, Any]:
     result_support = _read_report(state.path, "results/result_support_checkpoint.json")
     result_support_action = _result_support_action(state.path, result_support) if result_support else None
     if result_support_action and result_support_action.get("command") == "choose-result-route":
-        passport = load_project_passport(state.path)
+        passport = load_project_passport(state.path, include_literature_material=False)
         return {
             "status": "reported",
             "project_path": str(state.path),
@@ -1402,10 +1411,10 @@ def status_project(project: str | Path) -> dict[str, Any]:
         # A candidate edit may make method_plan or downstream stages stale.
         # Report that fact without routing the user back into the upstream
         # pipeline until the candidate generation is centrally reconciled.
-        edit_drift = detect_artifact_drift(state.path)
+        edit_drift = detect_artifact_drift(state.path, include_literature_material=False)
         generation = revision_cycle.get("draft_generation") or revision_cycle.get("candidate_generation") or 1
         reconciliation_status = str(revision_cycle.get("reconciliation_status") or "pending")
-        passport = load_project_passport(state.path)
+        passport = load_project_passport(state.path, include_literature_material=False)
         awaiting = passport.get("awaiting_checkpoint")
         if awaiting and awaiting.get("stage") == "core_evidence" and not awaiting.get("batch_id"):
             return _legacy_core_checkpoint_status(
@@ -1446,7 +1455,7 @@ def status_project(project: str | Path) -> dict[str, Any]:
                 ),
             },
         }
-    drift = detect_artifact_drift(state.path)
+    drift = detect_artifact_drift(state.path, include_literature_material=False)
     if drift.get("status") == "drift_detected" and drift.get("hard_reconciliation_required", True):
         return {
             "status": "reported",
@@ -1464,7 +1473,7 @@ def status_project(project: str | Path) -> dict[str, Any]:
                 "reason": "Artifact hashes changed since the last passport snapshot.",
             },
         }
-    passport = load_project_passport(state.path)
+    passport = load_project_passport(state.path, include_literature_material=False)
     awaiting = passport.get("awaiting_checkpoint")
     if awaiting:
         if awaiting.get("stage") == "core_evidence" and not awaiting.get("batch_id"):

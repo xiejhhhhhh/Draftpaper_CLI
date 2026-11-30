@@ -14,8 +14,11 @@ from urllib.parse import urlparse
 
 import bibtexparser
 
+from .literature_identity import observed_openalex_work_id
 from .project_scaffold import utc_now
 from .project_state import load_project
+from .state_kernel import atomic_write_json, atomic_write_text
+from .literature_transactions import literature_write
 
 
 REFERENCE_REGISTRY = "references/reference_registry.json"
@@ -43,7 +46,7 @@ def _read_json(path: Path) -> Any:
 
 def _write_json(path: Path, payload: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    atomic_write_json(path, payload)
 
 
 def _doi(value: Any) -> str:
@@ -264,6 +267,7 @@ def _bst_record(root: Path, style: str) -> dict[str, Any]:
     }
 
 
+@literature_write
 def build_reference_registry(project: str | Path) -> dict[str, Any]:
     state = load_project(project)
     effective_bibtex, merge_report = materialize_effective_bibliography(state.path)
@@ -279,7 +283,13 @@ def build_reference_registry(project: str | Path) -> dict[str, Any]:
         doi = _doi(entry.get("doi") or source.get("doi"))
         arxiv_id = _arxiv(entry.get("eprint") or source.get("arxiv_id"), entry.get("url") or source.get("url"))
         title_original = _plain_title(entry.get("title") or source.get("title"))
-        canonical_id = f"doi:{doi}" if doi else f"arxiv:{re.sub(r'v[0-9]+$', '', arxiv_id)}" if arxiv_id else f"title:{hashlib.sha256(_title_identity(title_original).encode()).hexdigest()[:20]}"
+        native_id = observed_openalex_work_id(source)
+        native_key = f"openalex_id:{native_id}" if native_id and source.get("work_id") == f"openalex_id:{native_id}" else ""
+        canonical_id = (
+            f"doi:{doi}" if doi else
+            f"arxiv:{re.sub(r'v[0-9]+$', '', arxiv_id)}" if arxiv_id else
+            native_key or f"title:{hashlib.sha256(_title_identity(title_original).encode()).hexdigest()[:20]}"
+        )
         work_type = _work_type(str(entry.get("ENTRYTYPE") or "misc").lower(), entry, arxiv_id)
         record = {
             "canonical_work_id": canonical_id,
@@ -296,6 +306,7 @@ def build_reference_registry(project: str | Path) -> dict[str, Any]:
             "pages_or_article_number": str(entry.get("pages") or entry.get("eid") or entry.get("article-number") or ""),
             "publisher": str(entry.get("publisher") or ""),
             "doi_normalized": doi,
+            **({"openalex_id": native_id} if canonical_id == native_key else {}),
             "canonical_url": _canonical_url(entry, doi, arxiv_id),
             "arxiv_id": arxiv_id,
             "eprint": arxiv_id if work_type == "preprint" else str(entry.get("eprint") or ""),
@@ -323,6 +334,9 @@ def build_reference_registry(project: str | Path) -> dict[str, Any]:
         groups.setdefault(record["canonical_work_id"], []).append(record)
     by_title: dict[tuple[str, str], list[dict[str, Any]]] = {}
     for record in records:
+        if record.get("openalex_id"):
+            # Do not group independently identified records by title alone.
+            continue
         title_key = _title_identity(record["title_original"])
         family = _version_family(str(record.get("work_type") or "misc"))
         by_title.setdefault((title_key, family), []).append(record)
@@ -382,6 +396,7 @@ def build_reference_registry(project: str | Path) -> dict[str, Any]:
     return {"status": "written", "record_count": len(records), "registry": REFERENCE_REGISTRY, "contract": BIBLIOGRAPHY_CONTRACT, "version_confirmation_required": registry["status"] != "ready"}
 
 
+@literature_write
 def inspect_reference_duplicates(project: str | Path) -> dict[str, Any]:
     state = load_project(project)
     registry = _read_json(state.path / REFERENCE_REGISTRY)
@@ -450,6 +465,7 @@ def _render_registry_bib(records: list[dict[str, Any]]) -> str:
     return "\n\n".join(entries) + ("\n" if entries else "")
 
 
+@literature_write
 def resolve_reference_version(project: str | Path, work: str, preferred_key: str) -> dict[str, Any]:
     state = load_project(project)
     registry = _read_json(state.path / REFERENCE_REGISTRY)
@@ -482,7 +498,7 @@ def resolve_reference_version(project: str | Path, work: str, preferred_key: str
         item for item in records
         if not item.get("related_versions") or item.get("preferred_citable_version") is True
     ]
-    (state.path / "references" / "library.bib").write_text(_render_registry_bib(rendered), encoding="utf-8")
+    atomic_write_text(state.path / "references" / "library.bib", _render_registry_bib(rendered))
     inspect_reference_duplicates(state.path)
     return {"status": "resolved", "canonical_work_id": work, "preferred_key": preferred_key, "rendered_reference_count": len(rendered)}
 
@@ -592,5 +608,5 @@ def render_reference_proof(project: str | Path) -> dict[str, Any]:
     page += "<table><thead><tr><th>Key</th><th>Title</th><th>Status</th><th>DOI</th><th>URL</th><th>Preferred</th></tr></thead><tbody>" + "".join(rows) + "</tbody></table></body></html>"
     target = state.path / REFERENCE_PROOF
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(page, encoding="utf-8")
+    atomic_write_text(target, page)
     return {"status": "written", "quality_status": report["status"], "proof": REFERENCE_PROOF, "record_count": len(rows)}

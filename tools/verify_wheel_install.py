@@ -11,7 +11,13 @@ import subprocess
 import sys
 import tempfile
 import venv
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+import zipfile
+
+try:
+    import tomllib
+except ModuleNotFoundError:  # Python 3.10
+    import tomli as tomllib
 
 
 RESOURCE_PATTERNS = ("*.json", "*.csv", "*.md")
@@ -29,6 +35,70 @@ EXPECTED_RELEASE_FIXTURE_IDS = tuple(SOURCE_RELEASE_MANIFEST["release_fixture_id
 # optional plotting dependency and is installed here explicitly so the core
 # wheel verification does not make it a default runtime dependency.
 RENDER_QA_REQUIREMENTS = ("rapidocr_onnxruntime>=1.2",)
+
+
+def _expected_runtime_files(root: Path) -> set[str]:
+    package = root / "draftpaper_cli"
+    files = set(package.rglob("*.py"))
+    config = root / "pyproject.toml"
+    if not config.is_file():
+        config = REPOSITORY_ROOT / "pyproject.toml"
+    with config.open("rb") as handle:
+        data = tomllib.load(handle)["tool"]["setuptools"]["package-data"]
+    for name, patterns in data.items():
+        parts = name.split(".")
+        if parts[0] != "draftpaper_cli":
+            continue
+        directory = root.joinpath(*parts)
+        for pattern in patterns:
+            files.update(directory.glob(pattern))
+    return {path.relative_to(root).as_posix() for path in files if path.is_file()
+            and not any(part.startswith(".") or part == "__pycache__" for part in path.relative_to(root).parts)}
+
+
+def _wheel_source_parity(wheel: Path, *, source_root: Path = REPOSITORY_ROOT) -> dict[str, object]:
+    """Reject stale build-cache modules before installing a candidate wheel."""
+    root = source_root.resolve()
+    seen: set[str] = set()
+    issues: list[str] = []
+
+    def digest(handle) -> bytes:
+        value = hashlib.sha256()
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            value.update(chunk)
+        return value.digest()
+
+    with zipfile.ZipFile(wheel) as archive:
+        for entry in archive.infolist():
+            if entry.is_dir():
+                continue
+            relative = PurePosixPath(entry.filename)
+            if relative.is_absolute() or ".." in relative.parts or "\\" in entry.filename or ":" in entry.filename:
+                issues.append(f"unsafe path: {entry.filename}")
+                continue
+            parts = relative.parts
+            if len(parts) >= 3 and parts[0].endswith(".data") and parts[1] in {"purelib", "platlib"} and parts[2] == "draftpaper_cli":
+                issues.append(f"noncanonical runtime placement: {entry.filename}")
+                continue
+            if not entry.filename.startswith("draftpaper_cli/"):
+                continue
+            if entry.filename in seen:
+                issues.append(f"duplicate entry: {entry.filename}")
+                continue
+            seen.add(entry.filename)
+            source = root.joinpath(*relative.parts).resolve()
+            if not source.is_relative_to(root) or not source.is_file():
+                issues.append(f"absent from source: {entry.filename}")
+                continue
+            with source.open("rb") as original, archive.open(entry) as packaged:
+                if digest(original) != digest(packaged):
+                    issues.append(f"content differs: {entry.filename}")
+    if not seen:
+        issues.append("no runtime package files")
+    issues.extend(f"missing from wheel: {name}" for name in sorted(_expected_runtime_files(root) - seen))
+    if issues:
+        raise ValueError("Wheel/source parity failed: " + "; ".join(issues))
+    return {"status": "passed", "package_file_count": len(seen)}
 
 
 def _normalised_sha256(value: bytes) -> str:
@@ -129,6 +199,10 @@ def main() -> int:
     if not wheels or wheels[-1] is None or not wheels[-1].is_file():
         raise SystemExit("No draftpaper-cli wheel was found.")
     wheel = wheels[-1].resolve()
+    try:
+        source_parity = _wheel_source_parity(wheel)
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
 
     source_summary = _source_registry_summary()
 
@@ -249,6 +323,7 @@ print(json.dumps({
 
     report = {
         "wheel": str(wheel),
+        "source_parity": source_parity,
         "source": source_summary,
         "installed": installed_summary,
         "matched": source_summary == installed_summary,

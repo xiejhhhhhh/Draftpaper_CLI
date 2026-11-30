@@ -10,6 +10,8 @@ import urllib.parse
 import urllib.request
 from typing import Any
 
+from .literature_metrics import citation_count_field, citation_metric_fields, utc_retrieval_time
+
 
 ZOTERO_API_ROOT = "https://api.zotero.org"
 ZOTERO_ITEM_LIMIT = 100
@@ -121,7 +123,7 @@ def _contexts(context: str) -> list[str]:
     return [clean]
 
 
-def zotero_item_to_reference(item: dict[str, Any], *, collection_name: str, context: str = "idea") -> dict[str, Any] | None:
+def zotero_item_to_reference(item: dict[str, Any], *, collection_name: str, context: str = "idea", retrieved_at: str | None = None) -> dict[str, Any] | None:
     data = item.get("data") or {}
     if not isinstance(data, dict):
         return None
@@ -142,7 +144,7 @@ def zotero_item_to_reference(item: dict[str, Any], *, collection_name: str, cont
         "url": str(data.get("url") or "").strip(),
         "abstract": " ".join(str(data.get("abstractNote") or "").split()),
         "publication": str(data.get("publicationTitle") or data.get("conferenceName") or data.get("proceedingsTitle") or "").strip(),
-        "citation_count": 0,
+        **citation_metric_fields(data.get(citation_count_field(data)), "zotero_collection", citation_count_field(data), retrieved_at),
         "source": "zotero_collection",
         "source_type": "zotero",
         "reference_origin": "existing_zotero",
@@ -179,10 +181,11 @@ def fetch_zotero_collection_items(
         api_key,
         limit=max(1, limit),
     )
+    retrieved_at = utc_retrieval_time()
     items = [
         item
         for item in (
-            zotero_item_to_reference(raw, collection_name=matched_name, context=context)
+            zotero_item_to_reference(raw, collection_name=matched_name, context=context, retrieved_at=retrieved_at)
             for raw in raw_items
         )
         if item

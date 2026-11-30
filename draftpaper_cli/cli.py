@@ -106,14 +106,15 @@ _LEGACY_NAME_MODULES = {
 def __getattr__(name: str) -> Any:
     """Resolve old cli-namespace imports lazily for ``cli_compat``."""
 
-    package = import_module(__package__)
+    package_name = __package__ or "draftpaper_cli"
+    package = import_module(package_name)
     if hasattr(package, name):
         value = getattr(package, name)
         globals()[name] = value
         return value
     module_name = _LEGACY_NAME_MODULES.get(name)
     if module_name:
-        module = import_module(module_name, package=__package__)
+        module = import_module(module_name, package=package_name)
         value = getattr(module, name)
         globals()[name] = value
         return value
@@ -309,6 +310,19 @@ def build_parser() -> argparse.ArgumentParser:
 
     build_registry = subparsers.add_parser("build-reference-registry", help="Normalize library.bib into the canonical reference registry and journal bibliography contract.")
     build_registry.add_argument("--project", required=True)
+    build_usage = subparsers.add_parser("build-reference-usage-plan", help="Build candidate citation roles before literature admission; does not confirm the corpus.")
+    build_usage.add_argument("--project", required=True)
+    prepare_analysis = subparsers.add_parser("prepare-literature-analysis", help="Prepare field-scoped literature analysis without applying or confirming it.")
+    prepare_analysis.add_argument("--project", required=True)
+    prepare_analysis.add_argument("--work-id", help="Required except for batch legacy_review_recovery.")
+    prepare_analysis.add_argument("--request-file", required=True, help="JSON analysis/dependencies, display_translation, or legacy_review_recovery with explicit source paths; no model call.")
+    prepare_analysis.add_argument("--summary-field", choices=["screening_summary", "deep_summary"], default="screening_summary")
+    prepare_analysis.add_argument("--attachment-read-budget", type=int, help="Total registered-PDF verification bytes for this read (default 64 MiB, maximum 1 GiB); no parsing or upload.")
+    apply_analysis = subparsers.add_parser("apply-literature-analysis", help="Apply a reviewed analysis proposal only while its actual dependencies remain current.")
+    apply_analysis.add_argument("--project", required=True)
+    apply_analysis.add_argument("--proposal-file", required=True)
+    apply_analysis.add_argument("--binding-hash", required=True)
+    apply_analysis.add_argument("--attachment-read-budget", type=int, help="Total registered-PDF verification bytes for this read (default 64 MiB, maximum 1 GiB); does not relax evidence gates.")
     inspect_duplicates = subparsers.add_parser("inspect-reference-duplicates", help="Inspect duplicate works and related publication versions without deleting references.")
     inspect_duplicates.add_argument("--project", required=True)
     resolve_version = subparsers.add_parser("resolve-reference-version", help="Confirm the preferred citable version of one canonical work before manuscript writing.")
@@ -546,6 +560,7 @@ def build_parser() -> argparse.ArgumentParser:
     search = subparsers.add_parser("search-literature", help="Search or import literature and write references artifacts.")
     search.add_argument("--project", required=True, help="Path to a project directory or project.json.")
     search.add_argument("--query", default=None, help="Optional explicit scholarly search query.")
+    search.add_argument("--research-query-plan", help="Project-relative JSON of bounded primary-evidence and method-background query groups. Requires --include-online.")
     search.add_argument("--limit", type=int, default=30, help="Maximum number of ranked references to keep.")
     search.add_argument("--from-json", default=None, help="Use a local JSON list of literature items instead of live search.")
     search.add_argument("--zotero-collection", default=None, help="Import references from a named Zotero collection.")
@@ -577,6 +592,24 @@ def build_parser() -> argparse.ArgumentParser:
     add_source.add_argument("--recursive", action="store_true", default=True)
     add_source.add_argument("--no-recursive", dest="recursive", action="store_false")
     add_source.add_argument("--copy-attachments", action="store_true", help="Copy local PDFs into the project under references/local_attachments/.")
+
+    zotero_attachment = subparsers.add_parser("register-zotero-attachment", help="Map one exact Zotero PDF to an existing work, or relocate identical content without parsing.")
+    zotero_attachment.add_argument("--project", required=True)
+    zotero_attachment.add_argument("--work-id", required=True)
+    zotero_attachment.add_argument("--zotero-key", required=True, help="Existing Zotero parent-item key for the selected work.")
+    zotero_attachment.add_argument("--path", required=True, help="Exact local PDF file, not a Zotero library directory.")
+    zotero_attachment.add_argument("--source-id", help="Existing registered attachment source to relocate; content must be unchanged.")
+    zotero_attachment.add_argument("--attachment-read-budget", type=int, help="Explicit byte budget (default 64 MiB; maximum 1 GiB).")
+
+    local_attachment = subparsers.add_parser("register-local-attachment", help="Map one reviewed local PDF to an existing or exact pending work without scanning, copying or parsing.")
+    local_attachment.add_argument("--project", required=True)
+    local_attachment.add_argument("--work-id", required=True)
+    local_attachment.add_argument("--path", required=True, help="One exact local PDF file.")
+    local_attachment.add_argument("--expected-content-sha256", required=True, help="Content SHA-256 reviewed in the material migration preview.")
+    local_version = local_attachment.add_mutually_exclusive_group()
+    local_version.add_argument("--source-id", help="Existing local attachment source to relocate; content must remain identical.")
+    local_version.add_argument("--previous-content-sha256", help="Explicit version change: SHA-256 of the currently selected document, while --expected-content-sha256 selects the new PDF.")
+    local_attachment.add_argument("--attachment-read-budget", type=int, help="Explicit byte budget (default 64 MiB; maximum 1 GiB).")
 
     list_sources = subparsers.add_parser("list-literature-sources", help="List registered local literature sources without exposing absolute paths.")
     list_sources.add_argument("--project", required=True)
@@ -631,6 +664,18 @@ def build_parser() -> argparse.ArgumentParser:
     repair_identity = subparsers.add_parser("repair-literature-identities", help="Preview or apply canonical work identity repair for current literature records.")
     repair_identity.add_argument("--project", required=True)
     repair_identity.add_argument("--apply", action="store_true")
+    recover_material = subparsers.add_parser("recover-literature-request", help="Preview or authorize one hash-bound material retry without fetching or parsing.")
+    recover_material.add_argument("--project", required=True)
+    recover_material.add_argument("--request-id", required=True)
+    recover_material.add_argument("--apply", action="store_true")
+    recover_material.add_argument("--packet-hash", default=None)
+    recover_material.add_argument("--acknowledge-duplicate-risk", action="store_true", help="Required when a previous external result is unknown; does not grant network or document access.")
+    request_material = subparsers.add_parser("request-literature-fulltext", help="Acquire material for one known work; binding requires a separate reviewed merge.")
+    request_material.add_argument("--project", required=True)
+    request_material.add_argument("--work-id", required=True)
+    request_material.add_argument("--allow-network", action="store_true")
+    request_material.add_argument("--document-class", choices=["published-public", "licensed-private", "unpublished", "sensitive", "unknown"], default="unknown")
+    request_material.add_argument("--timeout", type=int, default=90)
     migrate_literature = subparsers.add_parser("migrate-literature-index", help="Preview or apply a local-only migration of a legacy literature index.")
     migrate_literature.add_argument("--project", required=True)
     migrate_literature.add_argument("--index", default=None)
@@ -641,6 +686,9 @@ def build_parser() -> argparse.ArgumentParser:
     rollback_migration.add_argument("--receipt", default=None)
     rebuild_index = subparsers.add_parser("rebuild-literature-index", help="Rebuild the Core bilingual offline literature index from current records.")
     rebuild_index.add_argument("--project", required=True)
+    rebuild_index.add_argument("--attachment-read-budget", type=int, default=None, help="Maximum registered attachment bytes verified across both views (default 64 MiB, maximum 1 GiB).")
+    rebuild_index.add_argument("--reading-plan", help="Project-relative JSON listing works and required material. A passing plan is recorded; ordinary rebuilds recheck the recorded scope.")
+    rebuild_index.add_argument("--record-reading-plan", action="store_true", help="Record the explicit reading plan even when analysis or material is still pending.")
     quarantine_orphan = subparsers.add_parser("quarantine-orphan-literature", help="Move previewed orphan full-text artifacts into the project quarantine area.")
     quarantine_orphan.add_argument("--project", required=True)
     quarantine_orphan.add_argument("--report", default=None)
@@ -1428,7 +1476,9 @@ def _main_without_passport_refresh(
 ) -> int:
     for stream in (sys.stdout, sys.stderr):
         try:
-            stream.reconfigure(encoding="utf-8")
+            reconfigure = getattr(stream, "reconfigure", None)
+            if callable(reconfigure):
+                reconfigure(encoding="utf-8")
         except (AttributeError, ValueError):
             pass
     parser = build_parser()
@@ -1437,7 +1487,12 @@ def _main_without_passport_refresh(
     try:
         registered = dispatch_registered_command(args)
     except Exception as exc:
-        print(json.dumps({"status": "error", "message": str(exc)}, ensure_ascii=True), file=sys.stderr)
+        from .literature_review_publication import ReviewPublicationError
+
+        failure: dict[str, Any] = {"status": "error", "message": str(exc)}
+        if isinstance(exc, ReviewPublicationError):
+            failure["review_publication"] = exc.report
+        print(json.dumps(failure, ensure_ascii=True), file=sys.stderr)
         return 1
     if registered is not None:
         result, exit_code = registered
@@ -1529,6 +1584,7 @@ def main(argv: list[str] | None = None) -> int:
         "run-integrity-gate",
         "prepare-evidence-rebind",
         "apply-evidence-rebind",
+        "recover-literature-request",
     }
     author_edit_candidate_command = False
     if command in {"begin-managed-change", "apply-managed-change"} and project:
@@ -1551,7 +1607,7 @@ def main(argv: list[str] | None = None) -> int:
         allows_preexisting_drift = True
     preexisting_drift = False
     preexisting_drift_report: dict[str, Any] = {}
-    if mutates_project:
+    if mutates_project and project is not None:
         try:
             preexisting_drift_report = detect_artifact_drift(project)
             preexisting_drift = preexisting_drift_report.get("status") == "drift_detected"
@@ -1566,7 +1622,7 @@ def main(argv: list[str] | None = None) -> int:
             or (spec is not None and spec.formal_stage == "release")
         )
     )
-    if mutates_project and (hard_preexisting_drift or formal_release_path) and not allows_preexisting_drift:
+    if mutates_project and project is not None and (hard_preexisting_drift or formal_release_path) and not allows_preexisting_drift:
         message = "Project artifacts changed outside the managed command transaction. Synchronize stale state before retrying."
         try:
             record_command_transaction(
@@ -1617,7 +1673,7 @@ def main(argv: list[str] | None = None) -> int:
 
     write_guard = None
     workflow_trace = None
-    if mutates_project and spec is not None:
+    if mutates_project and project is not None and spec is not None:
         try:
             write_guard = WriteSetGuard(project, spec)
         except (BoundaryViolation, OSError) as exc:
@@ -1627,20 +1683,22 @@ def main(argv: list[str] | None = None) -> int:
         if preflight.get("status") != "passed":
             print(json.dumps(preflight, ensure_ascii=True), file=sys.stderr)
             return 4
-        workflow_trace = begin_workflow_trace(
-            project,
-            command,
-            vars(args),
-            stage=spec.pipeline_stage or spec.formal_stage,
-            action_kind="command",
-        )
+        with write_guard.observe_managed_writes():
+            workflow_trace = begin_workflow_trace(
+                project,
+                command,
+                vars(args),
+                stage=spec.pipeline_stage or spec.formal_stage,
+                action_kind="command",
+            )
 
     captured = io.StringIO()
     captured_errors = io.StringIO()
     execution_result: list[tuple[Any, dict[str, Any], int]] = []
     # A successful handler can still be rejected by write-set or commit checks.
     # Keep its result private until those checks finish, including compact mode.
-    with contextlib.redirect_stdout(captured), contextlib.redirect_stderr(captured_errors):
+    managed_scope = write_guard.observe_managed_writes() if write_guard is not None else contextlib.nullcontext()
+    with managed_scope, contextlib.redirect_stdout(captured), contextlib.redirect_stderr(captured_errors):
         exit_code = _main_without_passport_refresh(
             raw_argv,
             result_sink=execution_result,
@@ -1679,10 +1737,12 @@ def main(argv: list[str] | None = None) -> int:
             transaction_receipt=transaction_receipt,
         )
 
-    if mutates_project:
+    if mutates_project and project is not None:
         actual_write_set: tuple[str, ...] = ()
+        external_namespace_changes: tuple[str, ...] = ()
         if write_guard is not None:
             assessment = write_guard.assess()
+            external_namespace_changes = tuple(str(item) for item in assessment.get("external_namespace_changes") or ())
             if assessment.get("status") != "passed":
                 assessment["rollback"] = write_guard.rollback_violations(assessment)
                 rollback_complete = assessment["rollback"].get("status") == "rolled_back"
@@ -1705,6 +1765,7 @@ def main(argv: list[str] | None = None) -> int:
                         message=json.dumps(assessment, ensure_ascii=True),
                         failure_class="write_boundary_violation",
                         actual_write_set=assessment.get("actual_write_set"),
+                        external_namespace_changes=external_namespace_changes,
                     )
                 except (PassportError, ProjectStateError, OSError):
                     pass
@@ -1715,7 +1776,7 @@ def main(argv: list[str] | None = None) -> int:
                         workflow_trace,
                         process_status="completed",
                         command_exit_code=final_exit_code,
-                        transaction_status=assessment["rollback"].get("status"),
+                        transaction_status="rolled_back" if rollback_complete else "rollback_incomplete",
                         scientific_decision="not_committed",
                         failure_class="write_boundary_violation",
                         action_kind="rollback",
@@ -1736,6 +1797,7 @@ def main(argv: list[str] | None = None) -> int:
                     command=command,
                     scientific_exit_code=exit_code,
                     transaction_status="aborted_no_managed_writes",
+                    external_namespace_changes=external_namespace_changes,
                     baseline_clean=not preexisting_drift,
                     message="The command failed before changing any passport-managed artifact.",
                 )
@@ -1758,7 +1820,7 @@ def main(argv: list[str] | None = None) -> int:
         preserve_pending_drift = bool(command_payload.get("preserve_pending_drift")) or author_edit_candidate_command or (
             pending_additions_only and not explicit_baseline_adoption
         )
-        if command == "run-integrity-gate" and preexisting_drift:
+        if command in {"run-integrity-gate", "recover-literature-request"} and preexisting_drift:
             preserve_pending_drift = True
         try:
             if not preserve_pending_drift:
@@ -1770,6 +1832,7 @@ def main(argv: list[str] | None = None) -> int:
                     command=command,
                     scientific_exit_code=exit_code,
                     transaction_status="passport_refresh_failed",
+                    external_namespace_changes=external_namespace_changes,
                     baseline_clean=not preexisting_drift,
                     passport_event=None if preserve_pending_drift else event,
                     message=str(exc),
@@ -1788,6 +1851,7 @@ def main(argv: list[str] | None = None) -> int:
                 passport_event=None if preserve_pending_drift else event,
                 stage=spec.pipeline_stage or spec.formal_stage if spec is not None else None,
                 actual_write_set=actual_write_set,
+                external_namespace_changes=external_namespace_changes,
                 modified_paths=actual_write_set,
                 reopen_required=bool(command_payload.get("reopen_required")),
                 baseline_changed=bool(command_payload.get("baseline_changed")),

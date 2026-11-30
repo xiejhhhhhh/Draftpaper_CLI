@@ -12,6 +12,8 @@ from typing import Any
 
 from .citation_utils import bibtex_keys_in_text, citation_keys_in_text
 from .project_scaffold import _write_json, utc_now
+from .literature_transactions import literature_transaction
+from .literature_research_queries import METHOD, method_citation_allowed
 
 
 SECTION_PRIORITY = ["data", "methods", "discussion", "introduction"]
@@ -111,6 +113,20 @@ def _best_row(rows: list[dict[str, str]]) -> dict[str, str]:
 
 def build_reference_usage_plan(project: str | Path) -> dict[str, Any]:
     """Create a required citation-use plan from retained literature summaries."""
+    root = Path(project)
+    if (root / "project.json").is_file():
+        with literature_transaction(root):
+            return _build_reference_usage_plan(root)
+    if not (root / "references/literature_items.json").is_file() or (root / "references/literature_work_registry.json").exists():
+        raise ValueError("A managed project or explicit legacy literature directory is required")
+    # Preserve the established loose-directory API without fabricating a Core
+    # commit or granting it access to the shared, managed project library.
+    plan = _build_reference_usage_plan(root)
+    plan["sharing_status"] = "migration_required"
+    return plan
+
+
+def _build_reference_usage_plan(project: str | Path) -> dict[str, Any]:
     project_path = Path(project)
     references_dir = project_path / "references"
     references_dir.mkdir(parents=True, exist_ok=True)
@@ -140,15 +156,30 @@ def build_reference_usage_plan(project: str | Path) -> dict[str, Any]:
         target = _target_section(rows)
         row = _best_row(rows)
         citation_role, role_source = _citation_role(target, rows, item)
+        declared = item.get("project_citation_usage")
+        declared = declared if isinstance(declared, dict) else {}
+        if declared:
+            if declared.get("target_section") not in SECTION_PRIORITY:
+                raise ValueError(f"Invalid declared target section for {key}.")
+            if declared.get("citation_role") not in CITATION_ROLES:
+                raise ValueError(f"Invalid declared citation role for {key}.")
+            target = declared["target_section"]
+            citation_role = declared["citation_role"]
+            role_source = "explicit_project_candidate_usage"
+        method_only = item.get("research_evidence_scope") == METHOD
+        if method_only and not method_citation_allowed({"citation_role": citation_role, "target_section": target}):
+            target, citation_role = "methods", "method_or_tool_background"
+            role_source = "research_query_method_scope"
         entries.append(
             {
                 "citation_key": key,
-                "required": True,
+                "required": not method_only,
                 "target_section": target,
                 "citation_role": citation_role,
                 "citation_intent": citation_role,
                 "role_assignment_source": role_source,
-                "claim_scope": _clean_text(row.get("claim") or item.get("title") or "background evidence"),
+                "claim_scope": ("Method background only; not empirical evidence for this project." if method_only else
+                                _clean_text(declared.get("claim_scope") or row.get("claim") or item.get("title") or "background evidence")),
                 "evidence_summary": _best_evidence(rows, item),
                 "source": row.get("source") or item.get("source") or "",
                 "doi": row.get("doi") or item.get("doi") or "",
@@ -157,14 +188,18 @@ def build_reference_usage_plan(project: str | Path) -> dict[str, Any]:
             }
         )
 
+    method_only_keys = sorted(_key_for_item(item) for item in literature_items
+                              if isinstance(item, dict) and item.get("research_evidence_scope") == METHOD)
     plan = {
         "status": "written",
         "generated_at": utc_now(),
-        "policy": "Every retained reference in references/literature_summaries must be cited at least once outside Results.",
+        "policy": ("Required references must be cited outside Results. Research-query method background is optional and limited to its stated role."
+                   if method_only_keys else "Every retained reference in references/literature_summaries must be cited at least once outside Results."),
         "citation_role_contract_version": "dpl.citation_role.v2",
         "source_literature_keys": sorted(seen),
         "source_bibtex_keys": sorted(bib_keys),
-        "total_required_references": len(entries),
+        **({"source_method_only_keys": method_only_keys} if method_only_keys else {}),
+        "total_required_references": sum(bool(entry["required"]) for entry in entries),
         "entries": entries,
     }
     _write_json(references_dir / "reference_usage_plan.json", plan)
@@ -184,11 +219,14 @@ def ensure_reference_usage_plan(project: str | Path) -> dict[str, Any]:
     current_bib_keys = sorted(_library_keys(project_path))
     planned_literature_keys = sorted(str(item) for item in payload.get("source_literature_keys") or []) if isinstance(payload, dict) else []
     planned_bib_keys = sorted(str(item) for item in payload.get("source_bibtex_keys") or []) if isinstance(payload, dict) else []
+    method_only_keys = sorted(_key_for_item(item) for item in literature_items
+                              if isinstance(item, dict) and item.get("research_evidence_scope") == METHOD) if isinstance(literature_items, list) else []
     if (
         isinstance(payload, dict)
         and payload.get("entries")
         and planned_literature_keys == current_literature_keys
         and planned_bib_keys == current_bib_keys
+        and (payload.get("source_method_only_keys") or []) == method_only_keys
     ):
         return payload
     return build_reference_usage_plan(project_path)

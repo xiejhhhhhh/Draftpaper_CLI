@@ -13,11 +13,18 @@ import mimetypes
 import re
 import shutil
 from pathlib import Path
-from typing import Any
+from tempfile import SpooledTemporaryFile
+from typing import Any, BinaryIO, cast
 
+from .document_parse_quality import extract_pypdf_pages
+from .literature_pdf_abstract import local_pdf_abstract_fields
 from .project_scaffold import _write_json
 from .project_state import load_project
-from .references import enrich_pdf_text
+from .literature_transactions import literature_read_lock, literature_transaction, literature_write, verify_literature_commit
+from .literature_zotero_attachments import register_zotero_attachment as register_zotero_attachment
+from .literature_local_attachments import register_local_attachment as register_local_attachment
+from .literature_attachment_integrity import attachment_read_budget, exact_attachment_pdf, hash_attachment_pdf
+from .literature_read_policy import _restricted
 
 
 SOURCE_REGISTRY = "references/literature_source_registry.json"
@@ -65,8 +72,19 @@ def _read_registry(root: Path) -> dict[str, Any]:
     payload = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(payload, dict):
         raise ValueError("Literature source registry must be a JSON object.")
-    payload.setdefault("schema_version", "dpl.literature_source_registry.v1")
-    payload.setdefault("sources", [])
+    if payload.get("schema_version") != "dpl.literature_source_registry.v1":
+        raise ValueError("Incompatible literature source registry schema; explicit migration is required")
+    sources = payload.get("sources")
+    if not isinstance(sources, list) or any(not isinstance(source, dict) for source in sources):
+        raise ValueError("Invalid literature source registry records")
+    identities = [source.get("source_id") for source in sources]
+    if any(not isinstance(identity, str) or not identity.strip() for identity in identities):
+        raise ValueError("Invalid literature source identity")
+    if len(set(identities)) != len(identities):
+        raise ValueError("Duplicate literature source identity")
+    count = payload.get("source_count", len(sources))
+    if type(count) is not int or count != len(sources):
+        raise ValueError("Literature source registry count mismatch")
     return payload
 
 
@@ -76,6 +94,7 @@ def _write_registry(root: Path, payload: dict[str, Any]) -> Path:
     return path
 
 
+@literature_write
 def register_literature_source(
     project: str | Path,
     *,
@@ -102,13 +121,14 @@ def register_literature_source(
     sources = [item for item in registry.get("sources") or [] if isinstance(item, dict)]
     existing = next((item for item in sources if item.get("source_id") == identity), None)
     record = {
+        **(existing or {}),
         "source_id": identity,
         "source_type": source_type,
         "path": str(source_path),
         "context": context,
         "recursive": bool(recursive),
         "copy_attachments": bool(copy_attachments),
-        "retention_policy": "user_curated_preserve",
+        "retention_policy": (existing or {}).get("retention_policy", "user_curated_preserve"),
         "registered_at": existing.get("registered_at") if existing else None,
     }
     if existing:
@@ -142,18 +162,6 @@ def _first_title(text: str, fallback: str) -> str:
     return fallback
 
 
-def _identifiers(text: str) -> tuple[str, str]:
-    doi = ""
-    match = re.search(r"\b10\.\d{4,9}/[-._;()/:A-Z0-9]+", text or "", flags=re.I)
-    if match:
-        doi = match.group(0).rstrip(".,;)")
-    arxiv = ""
-    match = re.search(r"(?:arXiv:\s*|arxiv\.org/abs/)(\d{4}\.\d{4,5}(?:v\d+)?)", text or "", flags=re.I)
-    if match:
-        arxiv = match.group(1)
-    return doi, arxiv
-
-
 def _sidecar_metadata(pdf: Path) -> dict[str, Any]:
     for suffix in (".json", ".metadata.json"):
         candidate = pdf.with_suffix(suffix) if suffix == ".json" else pdf.with_name(pdf.stem + suffix)
@@ -176,16 +184,41 @@ def _local_pdf_item(
     *,
     attachment_path: Path | None = None,
     project_root: Path | None = None,
+    known_works: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     metadata = _sidecar_metadata(pdf)
     file_metadata = _file_metadata(pdf, root, parser="pypdf_quick_read")
+    pages: list[dict[str, Any]] = []
+    read_issue = ""
+    with SpooledTemporaryFile(max_size=4 * 1024 * 1024, mode="w+b") as buffer:
+        snapshot = cast(BinaryIO, buffer)
+        try:
+            digest = hash_attachment_pdf(attachment_path or pdf, attachment_read_budget(None), snapshot=snapshot)
+            if digest != file_metadata["local_file_id"]:
+                read_issue = "pdf_content_changed"
+            else:
+                snapshot.seek(0)
+                try:
+                    pages = extract_pypdf_pages(snapshot, max_pages=2)
+                except Exception:
+                    read_issue = "pdf_local_read_unavailable"
+        except (OSError, ValueError):
+            read_issue = "pdf_local_read_unavailable"
+    front = str(pages[0].get("text") or "") if pages else ""
+    text = "\f".join(str(page.get("text") or "")[:14000] for page in pages)
+    fields = local_pdf_abstract_fields(
+        text, first_page=front, file_sha256=file_metadata["local_file_id"], source_id=source_id,
+        metadata=metadata, known_works=known_works or [],
+    )
+    if read_issue:
+        fields["local_abstract_reason"] = read_issue
     item: dict[str, Any] = {
-        "title": metadata.get("title") or pdf.stem.replace("_", " ").replace("-", " "),
+        "title": metadata.get("title") or _first_title(front, pdf.stem.replace("_", " ").replace("-", " ")),
         "authors": metadata.get("authors") or [],
         "year": metadata.get("year") or "",
-        "doi": metadata.get("doi") or "",
+        "doi": "",
         "url": metadata.get("url") or "",
-        "abstract": metadata.get("abstract") or "",
+        "abstract": "",
         "publication": metadata.get("publication") or metadata.get("venue") or "",
         "source": "local_folder",
         "source_type": "local_import",
@@ -194,6 +227,7 @@ def _local_pdf_item(
         "user_confirmed": True,
         "retained": True,
         "current_project_use": "retain_only",
+        "citation_eligibility": "not_eligible_pending_review",
         "search_context": context if context != "all" else "idea",
         "search_contexts": ["idea", "data", "methods"] if context == "all" else [context],
         **file_metadata,
@@ -215,35 +249,33 @@ def _local_pdf_item(
             "title": "local_sidecar_or_pdf",
             "authors": "local_sidecar_or_pdf",
             "year": "local_sidecar_or_pdf",
-            "doi": "local_sidecar_or_pdf",
-            "abstract": "local_sidecar_or_pdf",
         },
-        "pdf_path": str(attachment_path or pdf),
+        **fields,
     }
+    if item.get("doi"):
+        item["field_provenance"]["doi"] = "embedded_primary_pdf_identifier"
+    if item.get("abstract"):
+        item["field_provenance"]["abstract"] = "identity_bound_local_pdf_abstract"
+    item["pdf_read_status"] = "abstract_only" if item.get("abstract") else "awaiting_material"
+    item["parser_state"] = "abstract_bound" if item.get("abstract") else "registered"
+    item["binding_status"] = "identity_pending" if item["work_id"].startswith("document:") else "local_metadata_bound"
     if attachment_path is not None and project_root is not None:
         item["local_attachment_path"] = attachment_path.relative_to(project_root).as_posix()
-    enriched = enrich_pdf_text(item)
-    excerpt = str(enriched.get("pdf_text_excerpt") or "")
-    if not metadata.get("title"):
-        enriched["title"] = _first_title(excerpt, item["title"])
-    doi, arxiv = _identifiers(" ".join([excerpt, str(metadata)]))
-    enriched["doi"] = str(metadata.get("doi") or doi)
-    if arxiv:
-        enriched["arxiv_id"] = arxiv
-        enriched["url"] = enriched.get("url") or f"https://arxiv.org/abs/{arxiv}"
-    enriched.pop("pdf_path", None)
-    enriched["pdf_read_status"] = enriched.get("pdf_read_status") or "metadata_only"
-    enriched["parser_state"] = "quick_read_unbound" if enriched.get("pdf_text_excerpt") else "registered"
-    enriched["binding_status"] = "identity_pending"
-    return enriched
+    return item
 
 
-def collect_local_folder_source(source: dict[str, Any], *, project_root: Path | None = None) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+def collect_local_folder_source(
+    source: dict[str, Any], *, project_root: Path | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     root = Path(str(source.get("path") or "")).expanduser().resolve()
     if not root.is_dir():
         return [], {"source_id": source.get("source_id"), "status": "missing", "path": "<missing>"}
     pattern = "**/*" if source.get("recursive", True) else "*"
-    files = [path for path in root.glob(pattern) if path.is_file() and path.suffix.lower() == ".pdf"]
+    files = [path for path in root.glob(pattern) if path.is_file() and path.suffix.lower() == ".pdf"
+             and not path.is_symlink() and path.resolve().is_relative_to(root)]
+    from .references import _load_existing_literature_items
+
+    known_works = _load_existing_literature_items(project_root / "references") if project_root and files else []
     items = []
     attachment_root = None
     if source.get("copy_attachments") and project_root is not None:
@@ -263,13 +295,21 @@ def collect_local_folder_source(source: dict[str, Any], *, project_root: Path | 
                 str(source.get("source_id") or ""),
                 attachment_path=attachment_path,
                 project_root=project_root,
+                known_works=known_works,
             )
         )
     report = {
         "source_id": source.get("source_id"),
         "status": "loaded",
         "file_count": len(files),
-        "parsed_count": sum(1 for item in items if item.get("pdf_text_excerpt")),
+        "parsed_count": sum(1 for item in items if item.get("abstract")),
+        "abstract_bound_count": sum(item["local_abstract_status"] == "bound" for item in items),
+        "abstract_awaiting_material_count": sum(item["local_abstract_status"] == "awaiting_material" for item in items),
+        "abstract_material": [
+            {"work_id": item["work_id"], "status": item["local_abstract_status"],
+             **({"reason": item["local_abstract_reason"]} if item.get("local_abstract_reason") else {})}
+            for item in items
+        ],
         "metadata_complete_count": sum(1 for item in items if item.get("doi") or item.get("authors")),
         "source_root_hash": _sha256_text(str(root)),
     }
@@ -401,14 +441,27 @@ def _parse_structured_file(path: Path, source: dict[str, Any]) -> list[dict[str,
     return []
 
 
-def collect_registered_sources(project: str | Path) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+def _restricted_source_report(source: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "source_id": source.get("source_id"),
+        "status": "skipped",
+        "reason_code": "source_permission_restricted",
+        "file_count": 0,
+        "item_count": 0,
+    }
+
+
+def collect_registered_sources(project: str | Path, *, registry: dict[str, Any] | None = None) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Collect all registered local folders/files into an analysis-only ledger."""
     state = load_project(project)
-    registry = _read_registry(state.path)
+    registry = _read_registry(state.path) if registry is None else registry
     items: list[dict[str, Any]] = []
     reports: list[dict[str, Any]] = []
     for source in registry.get("sources") or []:
         if not isinstance(source, dict):
+            continue
+        if _restricted(source):
+            reports.append(_restricted_source_report(source))
             continue
         if source.get("source_type") == "local_folder":
             source_items, report = collect_local_folder_source(source, project_root=state.path)
@@ -422,6 +475,14 @@ def collect_registered_sources(project: str | Path) -> tuple[list[dict[str, Any]
                 "item_count": len(source_items),
                 "logical_path": path.name if path.is_file() else "<missing>",
             }
+        elif source.get("source_type") in {"zotero_attachment", "local_attachment"}:
+            source_items = []
+            if source.get("pending_candidate_sha256"):
+                report = {"source_id": source["source_id"], "status": "awaiting_document_verification", "item_count": 0}
+            else:
+                path = exact_attachment_pdf(source)
+                report = {"source_id": source["source_id"], "status": "mapped" if path.is_file() else "missing",
+                          "file_count": int(path.is_file()), "item_count": 0, "logical_path": path.name}
         else:
             continue
         items.extend(source_items)
@@ -429,13 +490,26 @@ def collect_registered_sources(project: str | Path) -> tuple[list[dict[str, Any]
     return items, {"status": "loaded", "source_reports": reports, "item_count": len(items)}
 
 
-def _registered_pdf_paths(project: str | Path) -> list[Path]:
+def _registered_pdf_paths(project: str | Path, *, skipped_sources: list[dict[str, Any]] | None = None) -> list[Path]:
     """Return registered PDF inputs for the parser stage without exposing paths in reports."""
     state = load_project(project)
     registry = _read_registry(state.path)
     paths: list[Path] = []
     for source in registry.get("sources") or []:
-        if not isinstance(source, dict) or source.get("source_type") != "local_folder":
+        if not isinstance(source, dict):
+            continue
+        source_type = source.get("source_type")
+        if source_type not in {"zotero_attachment", "local_attachment", "local_folder"}:
+            continue
+        if _restricted(source):
+            if skipped_sources is not None:
+                skipped_sources.append(_restricted_source_report(source))
+            continue
+        if source_type in {"zotero_attachment", "local_attachment"}:
+            if not source.get("pending_candidate_sha256"):
+                exact = exact_attachment_pdf(source)
+                if exact.is_file():
+                    paths.append(exact)
             continue
         root = Path(str(source.get("path") or "")).expanduser().resolve()
         if not root.is_dir():
@@ -447,9 +521,16 @@ def _registered_pdf_paths(project: str | Path) -> list[Path]:
 
 def collect_literature_sources(project: str | Path) -> dict[str, Any]:
     state = load_project(project)
-    items, report = collect_registered_sources(project)
+    with literature_read_lock(state.path):
+        verify_literature_commit(state.path)
+        source_snapshot = _read_registry(state.path)
+    items, report = collect_registered_sources(state.path, registry=source_snapshot)
     output = state.path / "references" / "literature_source_collection.json"
-    _write_json(output, report)
+    with literature_transaction(state.path):
+        if _read_registry(state.path) != source_snapshot:
+            raise ValueError("Source configuration changed during collection; collect again from the current sources")
+        verify_literature_commit(state.path)
+        _write_json(output, report)
     return {
         "status": "collected",
         "project_path": str(state.path),
@@ -489,7 +570,8 @@ def reconcile_literature_sources(project: str | Path) -> dict[str, Any]:
     by_file_id = {str(item.get("local_file_id") or ""): item for item in current_items if isinstance(item, dict) and item.get("local_file_id")}
     from .mineru_adapter import parse_literature_document
 
-    for pdf_path in _registered_pdf_paths(state.path):
+    skipped_sources: list[dict[str, Any]] = []
+    for pdf_path in _registered_pdf_paths(state.path, skipped_sources=skipped_sources):
         file_id = _file_hash(pdf_path)
         matched = by_file_id.get(file_id)
         try:
@@ -506,6 +588,8 @@ def reconcile_literature_sources(project: str | Path) -> dict[str, Any]:
             parse_results.append({"path": pdf_path.name, "status": "failed", "error": str(exc)})
     result["reconciliation"] = "local_sources_merged_without_live_search"
     result["document_parse_results"] = parse_results
+    if skipped_sources:
+        result["document_parse_skipped_sources"] = skipped_sources
     return result
 
 
@@ -527,7 +611,8 @@ def parse_registered_literature_documents(project: str | Path, *, use_mineru: bo
     from .mineru_adapter import parse_literature_document
 
     results: list[dict[str, Any]] = []
-    for pdf_path in _registered_pdf_paths(state.path):
+    skipped_sources: list[dict[str, Any]] = []
+    for pdf_path in _registered_pdf_paths(state.path, skipped_sources=skipped_sources):
         file_id = _file_hash(pdf_path)
         matched = by_file_id.get(file_id)
         try:
@@ -561,6 +646,11 @@ def parse_registered_literature_documents(project: str | Path, *, use_mineru: bo
         "document_count": len(results),
         "status_counts": counts,
         "results": results,
+        **({"skipped_sources": skipped_sources} if skipped_sources else {}),
     }
     _write_json(state.path / "references" / "document_parse_batch_report.json", report)
-    return {"status": report["status"], "document_count": len(results), "status_counts": counts, "report": "references/document_parse_batch_report.json"}
+    return {
+        "status": report["status"], "document_count": len(results), "status_counts": counts,
+        "report": "references/document_parse_batch_report.json",
+        **({"skipped_sources": skipped_sources} if skipped_sources else {}),
+    }

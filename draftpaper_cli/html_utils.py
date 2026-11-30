@@ -9,6 +9,7 @@ from html import escape
 from pathlib import Path
 
 from .metadata import GENERATOR_HTML_META
+from .state_kernel import atomic_write_text
 
 
 def markdown_to_html(markdown: str, *, title: str = "DraftPaper Report") -> str:
@@ -80,7 +81,7 @@ def markdown_to_html(markdown: str, *, title: str = "DraftPaper Report") -> str:
 
 
 def write_html_report(path: Path, markdown: str, *, title: str) -> None:
-    path.write_text(markdown_to_html(markdown, title=title), encoding="utf-8")
+    atomic_write_text(path, markdown_to_html(markdown, title=title))
 
 
 def _inline_markdown(text: str) -> str:

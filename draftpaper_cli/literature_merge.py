@@ -4,21 +4,22 @@ from __future__ import annotations
 
 import hashlib
 import json
-import shutil
-import tempfile
 from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from .literature_repository import write_literature_registry
+from .literature_transactions import literature_write
 from .literature_sources import collect_registered_sources
 from .project_scaffold import _write_json
 from .project_state import load_project
+from .state_kernel import atomic_write_json
 from .references import _load_existing_literature_items, _reference_identity, normalize_reference_items, refresh_reference_outputs, write_reference_outputs
 
 
 PREVIEW_RELATIVE_PATH = "references/literature_merge_preview.json"
+MATERIAL_PREVIEW_RELATIVE_PATH = "references/literature_material_merge_preview.json"
 RECEIPT_RELATIVE_PATH = "references/literature_merge_receipt.json"
 
 
@@ -34,6 +35,14 @@ def _read_json(path: Path, default: Any) -> Any:
         return default
 
 
+def _baseline_binding(references_dir: Path) -> dict[str, str | None]:
+    return {
+        name: "sha256:" + hashlib.sha256((references_dir / name).read_bytes()).hexdigest()
+        if (references_dir / name).is_file() else None
+        for name in ("literature_items.json", "literature_work_registry.json", "literature_source_registry.json")
+    }
+
+
 def _field_changes(before: dict[str, Any], after: dict[str, Any]) -> list[str]:
     changes: list[str] = []
     for key in sorted(set(before) | set(after)):
@@ -42,6 +51,7 @@ def _field_changes(before: dict[str, Any], after: dict[str, Any]) -> list[str]:
     return changes
 
 
+@literature_write
 def build_literature_merge_preview(
     project: str | Path,
     *,
@@ -50,9 +60,17 @@ def build_literature_merge_preview(
     source_report: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     state = load_project(project)
+    material = isinstance(source_report, dict) and "material_request_binding" in source_report
+    if material and mode != "augment":
+        raise ValueError("Material request binding requires an augment-only merge")
+    preview_relative = MATERIAL_PREVIEW_RELATIVE_PATH if material else PREVIEW_RELATIVE_PATH
     baseline = _load_existing_literature_items(state.path / "references") if mode != "replace" else []
     incoming_items = [item for item in incoming or [] if isinstance(item, dict) and str(item.get("title") or "").strip()]
-    merged = normalize_reference_items([*baseline, *incoming_items])
+    if material:
+        incoming_ids = {_reference_identity(item) for item in incoming_items}
+        merged = normalize_reference_items([*[item for item in baseline if _reference_identity(item) not in incoming_ids], *incoming_items])
+    else:
+        merged = normalize_reference_items([*baseline, *incoming_items])
     baseline_map = {_reference_identity(item): item for item in baseline if _reference_identity(item)}
     merged_map = {_reference_identity(item): item for item in merged if _reference_identity(item)}
     additions = sorted(set(merged_map) - set(baseline_map))
@@ -66,9 +84,10 @@ def build_literature_merge_preview(
         if _field_changes(baseline_map[work_id], merged_map[work_id])
     ]
     payload: dict[str, Any] = {
-        "schema_version": "dpl.literature_merge_packet.v1",
+        "schema_version": "dpl.literature_merge_packet.v2" if material else "dpl.literature_merge_packet.v1",
         "project_path": str(state.path),
         "mode": mode,
+        "baseline_binding": _baseline_binding(state.path / "references"),
         "baseline_count": len(baseline),
         "incoming_count": len(incoming_items),
         "proposed_count": len(merged),
@@ -80,11 +99,11 @@ def build_literature_merge_preview(
     }
     payload["packet_hash"] = _packet_hash(payload)
     payload["created_at"] = datetime.now(timezone.utc).isoformat()
-    _write_json(state.path / PREVIEW_RELATIVE_PATH, payload)
+    _write_json(state.path / preview_relative, payload)
     return {
         "status": "preview",
         "packet_hash": payload["packet_hash"],
-        "preview": PREVIEW_RELATIVE_PATH,
+        "preview": preview_relative,
         "baseline_count": len(baseline),
         "incoming_count": len(incoming_items),
         "proposed_count": len(merged),
@@ -93,40 +112,82 @@ def build_literature_merge_preview(
     }
 
 
-def apply_literature_merge(project: str | Path, *, packet_hash: str) -> dict[str, Any]:
+def _merge_rollback_receipt(project: str | Path, *, packet_hash: str) -> None:
     state = load_project(project)
-    preview_path = state.path / PREVIEW_RELATIVE_PATH
-    payload = _read_json(preview_path, {})
-    if not isinstance(payload, dict) or str(payload.get("packet_hash") or "") != str(packet_hash):
+    atomic_write_json(state.path / RECEIPT_RELATIVE_PATH, {
+        "schema_version": "dpl.literature_merge_receipt.v1",
+        "status": "rolled_back",
+        "packet_hash": packet_hash,
+        "rollback_reason": "apply_failed",
+        "applied_at": datetime.now(timezone.utc).isoformat(),
+    })
+
+
+def _selected_preview(root: Path, packet_hash: str) -> tuple[str, dict[str, Any]]:
+    matches = [
+        (relative, payload)
+        for relative in (PREVIEW_RELATIVE_PATH, MATERIAL_PREVIEW_RELATIVE_PATH)
+        if isinstance(payload := _read_json(root / relative, {}), dict)
+        and str(payload.get("packet_hash") or "") == str(packet_hash)
+    ]
+    if len(matches) != 1:
         raise ValueError("Literature merge packet hash does not match the current preview.")
+    return matches[0]
+
+
+def apply_literature_merge(project: str | Path, *, packet_hash: str) -> dict[str, Any]:
+    from .literature_material_requests import material_result_guard
+    from .literature_transactions import literature_read_lock
+
+    state = load_project(project)
+    with literature_read_lock(state.path):
+        relative, payload = _selected_preview(state.path, packet_hash)
+        if relative == MATERIAL_PREVIEW_RELATIVE_PATH:
+            report = payload.get("source_report")
+            binding = report.get("material_request_binding") if isinstance(report, dict) else None
+            if not isinstance(binding, dict) or not isinstance(binding.get("request_id"), str) or not isinstance(binding.get("result_ref"), dict):
+                raise ValueError("Invalid material request binding")
+            with material_result_guard(state.path, request_id=binding["request_id"], result_ref=binding["result_ref"]):
+                return _apply_literature_merge(state.path, packet_hash=packet_hash)
+        return _apply_literature_merge(state.path, packet_hash=packet_hash)
+
+
+@literature_write(on_rollback=_merge_rollback_receipt)
+def _apply_literature_merge(project: str | Path, *, packet_hash: str) -> dict[str, Any]:
+    state = load_project(project)
+    relative, payload = _selected_preview(state.path, packet_hash)
+    expected_schema = "dpl.literature_merge_packet.v2" if relative == MATERIAL_PREVIEW_RELATIVE_PATH else "dpl.literature_merge_packet.v1"
+    if payload.get("schema_version") != expected_schema:
+        raise ValueError("Incompatible literature merge preview schema or location")
     if _packet_hash(payload) != str(packet_hash):
         raise ValueError("Literature merge preview contents changed after hashing.")
     references_dir = state.path / "references"
-    backup_root = Path(tempfile.mkdtemp(prefix="literature-merge-backup-"))
-    backup_references = backup_root / "references"
-    shutil.copytree(references_dir, backup_references, dirs_exist_ok=True)
-    try:
+    if payload.get("baseline_binding") != _baseline_binding(references_dir):
+        raise ValueError("Literature merge baseline changed or is unbound; regenerate the preview before applying.")
+    report = payload.get("source_report") or {}
+    if relative == MATERIAL_PREVIEW_RELATIVE_PATH:
+        from .literature_fetch_requests import verify_material_merge_binding
+
+        if payload.get("mode") != "augment" or not isinstance(report, dict):
+            raise ValueError("Invalid material request binding mode")
+        expected = verify_material_merge_binding(state.path, payload)
+        from .literature_repository import project_registry_items, replace_literature_records
+
+        records = project_registry_items(state.path)
+        records = [expected if item["work_id"] == expected["work_id"] else item for item in records]
+        if report["material_request_binding"].get("pending_candidate_sha256"):
+            records.append(expected)
+        result = replace_literature_records(state.path, records)
+    elif isinstance(report, dict) and "material_request_binding" in report:
+        raise ValueError("Material request binding requires the versioned material preview")
+    else:
         result = write_reference_outputs(
             state.path,
             payload.get("incoming") or [],
             query=str(state.metadata.get("idea") or ""),
             search_queries={"mode": "apply_literature_merge", "merge_mode": str(payload.get("mode") or "augment"), "packet_hash": packet_hash},
         )
-        registry = write_literature_registry(state.path, _load_existing_literature_items(state.path / "references"))
-    except Exception:
-        if references_dir.exists():
-            shutil.rmtree(references_dir)
-        shutil.copytree(backup_references, references_dir, dirs_exist_ok=True)
-        _write_json(state.path / RECEIPT_RELATIVE_PATH, {
-            "schema_version": "dpl.literature_merge_receipt.v1",
-            "status": "rolled_back",
-            "packet_hash": packet_hash,
-            "rollback_reason": "apply_failed",
-            "applied_at": datetime.now(timezone.utc).isoformat(),
-        })
-        raise
-    finally:
-        shutil.rmtree(backup_root, ignore_errors=True)
+    registry = write_literature_registry(state.path, _load_existing_literature_items(state.path / "references"))
     receipt = {
         "schema_version": "dpl.literature_merge_receipt.v1",
         "status": "applied",
@@ -142,6 +203,8 @@ def apply_literature_merge(project: str | Path, *, packet_hash: str) -> dict[str
 
 def sync_literature_sources(project: str | Path, *, apply: bool = False, packet_hash: str | None = None) -> dict[str, Any]:
     state = load_project(project)
+    if apply and packet_hash:
+        return apply_literature_merge(state.path, packet_hash=packet_hash)
     items, report = collect_registered_sources(state.path)
     preview = build_literature_merge_preview(state.path, incoming=items, mode="augment", source_report=report)
     if not apply:
@@ -167,12 +230,19 @@ def repair_literature_identities(project: str | Path, *, apply: bool = False) ->
     return {"status": "applied", "change_count": len(changes), "item_count": result.get("item_count"), "registry": registry}
 
 
-def rebuild_literature_index(project: str | Path) -> dict[str, Any]:
-    result = refresh_reference_outputs(project)
+def rebuild_literature_index(
+    project: str | Path, *, attachment_read_budget: int | None = None, reading_plan: str | None = None,
+    record_reading_plan: bool = False,
+) -> dict[str, Any]:
+    result = refresh_reference_outputs(project, attachment_read_budget=attachment_read_budget, reading_plan=reading_plan,
+                                       record_reading_plan=record_reading_plan)
     return {
         "status": "rebuilt",
+        "review_index": result.get("review_index"),
+        "detail_index": result.get("detail_index"),
         "outputs": result.get("outputs") or [],
         "item_count": result.get("item_count", 0),
         "snapshot_hash": result.get("snapshot_hash"),
         "manifest": result.get("manifest"),
+        "review_publication": result.get("review_publication"),
     }

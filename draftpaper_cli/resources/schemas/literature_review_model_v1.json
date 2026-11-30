@@ -1,0 +1,35 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "dpl.literature_review_model.v1",
+  "title": "Independent Core literature review projection",
+  "type": "object",
+  "required": ["schema_version", "producer", "project_id", "scope", "input_binding", "generation", "summary", "counts", "items"],
+  "properties": {
+    "schema_version": {"const": "dpl.literature_review_model.v1"},
+    "producer": {"const": "Draftpaper-loop"},
+    "project_id": {"type": ["string", "null"]},
+    "scope": {"enum": ["candidates", "active", "confirmed"]},
+    "input_binding": {"type": "object", "required": ["registry_hash", "snapshot_hash"], "properties": {"registry_hash": {"type": ["string", "null"]}, "snapshot_hash": {"type": ["string", "null"]}}, "additionalProperties": true},
+    "generation": {"type": "string", "pattern": "^sha256:[a-f0-9]{64}$"},
+    "summary": {"$ref": "#/$defs/localized"},
+    "counts": {"type": "object", "required": ["total", "analysis_available", "analysis_pending", "restricted", "sources"], "properties": {"total": {"type": "integer", "minimum": 0}, "analysis_available": {"type": "integer", "minimum": 0}, "analysis_historical_reading": {"type": "integer", "minimum": 0}, "analysis_verification_deferred": {"type": "integer", "minimum": 0}, "analysis_pending": {"type": "integer", "minimum": 0}, "restricted": {"type": "integer", "minimum": 0}, "sources": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 0}}}, "additionalProperties": true},
+    "items": {"type": "array", "items": {"type": "object", "required": ["work_id", "anchor", "title", "source_types", "scores", "content", "states", "evidence", "pending_actions"], "properties": {
+      "work_id": {"type": "string", "minLength": 1},
+      "anchor": {"type": "string", "pattern": "^work-[a-f0-9]{24}$"},
+      "title": {"type": "string"},
+      "pdf_links": {"type": "array", "items": {"type": "object", "required": ["kind", "href"], "properties": {"kind": {"enum": ["local", "online"]}, "href": {"type": "string", "minLength": 1}}, "additionalProperties": false}},
+      "source_types": {"type": "array", "items": {"type": "string"}, "minItems": 1, "uniqueItems": true},
+      "scores": {"type": "object", "additionalProperties": {"type": "object", "required": ["value", "status"], "properties": {"value": {"type": ["number", "null"]}, "status": {"type": "string"}}}},
+      "content": {"type": "object", "additionalProperties": {"$ref": "#/$defs/localized"}},
+      "admission_assessment": {"$ref": "#/$defs/admissionAssessment"},
+      "states": {"type": "object", "required": ["analysis", "parse", "admission", "confirmation", "deep_reading"], "properties": {"analysis": {"enum": ["available", "historical_reading", "verification_deferred", "abstract_only", "pending", "stale", "blocked"]}, "parse": {"type": "string"}, "admission": {"type": "string"}, "confirmation": {"type": "string"}, "deep_reading": {"type": "string"}}},
+      "evidence": {"type": "array", "items": {"type": "object", "required": ["kind", "path"], "properties": {"kind": {"enum": ["parse", "passage"]}, "path": {"type": "string"}}, "additionalProperties": true}},
+      "pending_actions": {"type": "array", "items": {"$ref": "#/$defs/localized"}}
+    }, "additionalProperties": true}}
+  },
+  "$defs": {
+    "localized": {"type": "object", "required": ["zh-CN", "en"], "properties": {"zh-CN": {"type": "string"}, "en": {"type": "string"}}, "additionalProperties": false},
+    "admissionAssessment": {"type": "object", "properties": {"decision": {"enum": ["accepted", "excluded", "deferred"]}, "reason": {"$ref": "#/$defs/localized"}, "source": {"const": "verified_core_receipt"}, "receipt_hash": {"type": "string", "pattern": "^sha256:[a-f0-9]{64}$"}}, "oneOf": [{"maxProperties": 0}, {"required": ["decision", "reason", "source", "receipt_hash"]}], "additionalProperties": false}
+  },
+  "additionalProperties": true
+}

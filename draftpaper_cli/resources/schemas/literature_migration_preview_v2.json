@@ -1,0 +1,22 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "dpl.literature_migration_preview.v2",
+  "title": "Input-bound scoped literature migration preview",
+  "type": "object",
+  "required": ["schema_version", "packet_hash", "source_index", "input_binding", "items", "handmade_review_action"],
+  "properties": {
+    "schema_version": {"const": "dpl.literature_migration_preview.v2"},
+    "packet_hash": {"type": "string", "pattern": "^sha256:[a-f0-9]{64}$"},
+    "source_index": {"type": "string", "minLength": 1},
+    "input_binding": {
+      "type": "object", "required": ["source_index_sha256", "artifacts"],
+      "properties": {
+        "source_index_sha256": {"type": "string", "pattern": "^sha256:[a-f0-9]{64}$"},
+        "artifacts": {"type": "object", "additionalProperties": {"type": ["string", "null"]}}
+      }, "additionalProperties": false
+    },
+    "items": {"type": "array", "items": {"type": "object"}},
+    "handmade_review_action": {"enum": ["archive_before_replace", "none"]}
+  },
+  "additionalProperties": true
+}

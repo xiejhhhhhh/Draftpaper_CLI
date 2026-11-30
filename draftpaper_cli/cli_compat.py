@@ -383,6 +383,7 @@ def dispatch_compat_command(args: Any) -> int:
                 enrich_code_sources=args.enrich_code_sources,
                 enrich_code_sources_online=args.enrich_code_sources_online,
                 fetch_policy_mode=args.fetch_policy_mode,
+                research_query_plan=args.research_query_plan,
             )
         except (ValueError, ZoteroAdapterError) as exc:
             print(json.dumps({"status": "error", "message": str(exc)}, ensure_ascii=False), file=sys.stderr)

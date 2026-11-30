@@ -660,17 +660,21 @@ print(json.dumps({
                         "--output", "results/tables/metrics.csv", output_mode,
                     ], capture_output=True, text=True)
 
-                    self.assertEqual(completed.returncode, 4 if recoverable else 5, completed.stderr)
+                    self.assertEqual(completed.returncode, 5, completed.stderr)
                     self.assertEqual(completed.stdout, "", "A rejected transaction must not publish its handler success.")
                     payload = json.loads(completed.stderr)
                     self.assertEqual(payload["status"], "boundary_violation")
                     self.assertEqual(payload["violations"], [forbidden])
-                    self.assertEqual(payload["rollback"]["status"], "rolled_back" if recoverable else "rollback_incomplete")
+                    self.assertEqual(payload["rollback"]["status"], "rollback_incomplete")
+                    self.assertIn(forbidden, payload["rollback"]["preserved_unattributed"])
+                    self.assertIn("results/tables/metrics.csv", payload["rollback"]["preserved_unattributed"])
                     self.assertEqual(payload["command_exit_code"], completed.returncode)
                     self.assertEqual((project.path / "project.json").read_bytes(), original_state)
-                    self.assertFalse((project.path / forbidden).exists())
-                    if recoverable:
-                        self.assertEqual(metrics.read_text(encoding="utf-8"), original)
+                    # Subprocess outputs have no command-local write receipt.
+                    # Preserve them for review rather than claiming ownership
+                    # and potentially deleting a concurrent author's content.
+                    self.assertTrue((project.path / forbidden).exists())
+                    self.assertEqual(metrics.read_text(encoding="utf-8"), "metric,value\nf1,0.88\n")
                     receipt = json.loads((project.path / "transaction_ledger.jsonl").read_text(encoding="utf-8").splitlines()[-1])
                     self.assertEqual(receipt["scientific_exit_code"], 0)
                     self.assertEqual(receipt["transaction_status"], payload["transaction_status"])

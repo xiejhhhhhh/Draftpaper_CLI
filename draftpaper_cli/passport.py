@@ -6,7 +6,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
+from collections.abc import Iterator
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -147,6 +149,18 @@ DIRECT_DISCOVERY_EXCLUDED_SUFFIXES = frozenset(
     }
 )
 DIRECT_DISCOVERY_MAX_BYTES = 64 * 1024 * 1024
+LITERATURE_MATERIAL_DIRS = frozenset({
+    "document_parses", "local_attachments", "fulltext", "literature_summaries", "review",
+})
+
+
+def is_literature_material_artifact(relative: str) -> bool:
+    parts = str(relative).replace("\\", "/").split("/")
+    return bool(parts and parts[0] == "references" and (
+        len(parts) > 1 and parts[1] in LITERATURE_MATERIAL_DIRS
+        or Path(parts[-1]).suffix.lower() == ".pdf"
+        or parts[-1] == "literature_review_notes.md"
+    ))
 
 
 class PassportError(RuntimeError):
@@ -249,13 +263,22 @@ def _stage_from_relative(relative: str) -> str:
     return first
 
 
-def _stage_manifest_outputs(project_path: Path, metadata: dict[str, Any]) -> list[str]:
+def _stage_manifest_outputs(
+    project_path: Path, metadata: dict[str, Any], *, include_literature_material: bool = True,
+) -> list[str]:
     outputs: list[str] = []
     for stage_meta in (metadata.get("stages") or {}).values():
         manifest = str(stage_meta.get("manifest") or "")
         if not manifest:
             continue
         manifest_path = project_path / manifest
+        if not include_literature_material:
+            try:
+                relative = manifest_path.resolve().relative_to(project_path.resolve()).as_posix()
+            except (OSError, ValueError):
+                continue
+            if is_literature_material_artifact(relative):
+                continue
         manifest_payload = _read_json(manifest_path, {}) if manifest_path.exists() else {}
         if isinstance(manifest_payload, dict):
             outputs.extend(str(item) for item in (manifest_payload.get("output_files") or []) if str(item).strip())
@@ -331,6 +354,7 @@ def _direct_workspace_artifacts(
     *,
     declared: set[str],
     include_large: bool = False,
+    include_literature_material: bool = True,
 ) -> list[str]:
     """Find likely author-edited artifacts without crawling project internals."""
 
@@ -339,7 +363,7 @@ def _direct_workspace_artifacts(
         root = project_path / root_name
         if not root.is_dir():
             continue
-        for path in root.rglob("*"):
+        for path in _workspace_files(root, project_path, include_literature_material):
             if not path.is_file() or path.is_symlink():
                 continue
             try:
@@ -369,15 +393,38 @@ def _direct_workspace_artifacts(
     return discovered
 
 
-def collect_artifacts(project: str | Path) -> list[dict[str, Any]]:
+def _workspace_files(root: Path, project_path: Path, include_literature_material: bool) -> Iterator[Path]:
+    # Prune before walking, rather than enumerating every cached body file.
+    for directory, subdirs, filenames in os.walk(root, followlinks=False):
+        subdirs[:] = [
+            name for name in subdirs
+            if name not in DIRECT_DISCOVERY_EXCLUDED_DIRS
+            and not (Path(directory) / name).is_symlink()
+            and (include_literature_material or not is_literature_material_artifact(
+                (Path(directory) / name).relative_to(project_path).as_posix()
+            ))
+        ]
+        for filename in filenames:
+            path = Path(directory) / filename
+            if include_literature_material or not is_literature_material_artifact(
+                path.relative_to(project_path).as_posix()
+            ):
+                yield path
+
+
+def collect_artifacts(project: str | Path, *, include_literature_material: bool = True) -> list[dict[str, Any]]:
     """Collect current project artifacts with stable hashes."""
     project_path = project_root(project)
     metadata = _metadata(project_path)
     candidates = list(ROOT_ARTIFACTS)
-    candidates.extend(_stage_manifest_outputs(project_path, metadata))
+    candidates.extend(_stage_manifest_outputs(
+        project_path, metadata, include_literature_material=include_literature_material,
+    ))
     candidates.extend(_code_manifest_artifacts(project_path))
     declared = {str(item).replace("\\", "/").strip() for item in candidates if str(item).strip()}
-    candidates.extend(_direct_workspace_artifacts(project_path, declared=declared))
+    candidates.extend(_direct_workspace_artifacts(
+        project_path, declared=declared, include_literature_material=include_literature_material,
+    ))
     seen: set[str] = set()
     artifacts: list[dict[str, Any]] = []
     for relative in candidates:
@@ -385,10 +432,14 @@ def collect_artifacts(project: str | Path) -> list[dict[str, Any]]:
         if not normalized or normalized in seen:
             continue
         seen.add(normalized)
+        if not include_literature_material and is_literature_material_artifact(normalized):
+            continue
         path = (project_path / normalized).resolve()
         try:
-            path.relative_to(project_path.resolve())
+            resolved_relative = path.relative_to(project_path.resolve()).as_posix()
         except ValueError:
+            continue
+        if not include_literature_material and is_literature_material_artifact(resolved_relative):
             continue
         if not path.is_file():
             continue
@@ -531,9 +582,9 @@ def _latest_unconsumed_checkpoint(project_path: Path) -> dict[str, Any] | None:
     return None
 
 
-def _build_passport(project_path: Path, *, event: str) -> dict[str, Any]:
+def _build_passport(project_path: Path, *, event: str, include_literature_material: bool = True) -> dict[str, Any]:
     metadata = _metadata(project_path)
-    artifacts = collect_artifacts(project_path)
+    artifacts = collect_artifacts(project_path, include_literature_material=include_literature_material)
     awaiting = _latest_unconsumed_checkpoint(project_path)
     passport = {
         "schema_version": 1,
@@ -617,12 +668,14 @@ def refresh_project_passport(project: str | Path, *, event: str = "refresh") -> 
     return _write_passport(project_path, event=event)
 
 
-def load_project_passport(project: str | Path) -> dict[str, Any]:
+def load_project_passport(project: str | Path, *, include_literature_material: bool = True) -> dict[str, Any]:
     """Load passport without mutating older projects."""
     project_path = project_root(project)
     passport_path = project_path / PASSPORT_FILES["passport"]
     if not passport_path.exists() or not passport_path.read_text(encoding="utf-8").strip():
-        return _build_passport(project_path, event="read_only_snapshot")
+        return _build_passport(
+            project_path, event="read_only_snapshot", include_literature_material=include_literature_material,
+        )
     payload = _read_json(passport_path, {})
     if not isinstance(payload, dict):
         raise PassportError(f"{passport_path} must contain an object.")

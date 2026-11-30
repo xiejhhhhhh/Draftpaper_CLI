@@ -9,6 +9,7 @@ from typing import Any
 from .project_scaffold import _write_json
 from .project_state import load_project
 from .literature_relevance import classify_content_roles
+from .literature_transactions import literature_write
 
 
 ROLE_NAMES = ("problem_gap", "data_provenance", "method", "evaluation_standard", "baseline", "limitations")
@@ -26,6 +27,7 @@ def _roles(item: dict[str, Any]) -> set[str]:
     return {role for role, evidence in role_evidence.items() if isinstance(evidence, dict) and evidence.get("supported")}
 
 
+@literature_write
 def review_literature_coverage(project: str | Path) -> dict[str, Any]:
     state = load_project(project)
     references_dir = state.path / "references"

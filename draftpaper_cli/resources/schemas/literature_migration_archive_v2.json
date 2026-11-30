@@ -1,0 +1,20 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "dpl.literature_migration_archive.v2",
+  "title": "Bounded hash-checked managed-file archive",
+  "type": "object",
+  "required": ["schema_version", "packet_hash", "entries"],
+  "properties": {
+    "schema_version": {"const": "dpl.literature_migration_archive.v2"},
+    "packet_hash": {"type": "string", "pattern": "^sha256:[a-f0-9]{64}$"},
+    "entries": {
+      "type": "array", "items": {
+        "type": "object", "required": ["path", "existed", "sha256"],
+        "properties": {"path": {"type": "string", "minLength": 1}, "existed": {"type": "boolean"}, "sha256": {"type": ["string", "null"]}},
+        "additionalProperties": false
+      }
+    },
+    "after": {"type": "object", "additionalProperties": {"type": ["string", "null"]}}
+  },
+  "additionalProperties": false
+}
