@@ -374,9 +374,9 @@ def test_concurrent_stage_update_is_not_lost_by_literature_rollback(tmp_path, mo
     def failing_writer():
         with pytest.raises(RuntimeError, match="projection"):
             with literature_transaction(root):
-                holding.set()
                 update_stage_status(root, "references", "failed")
-                assert release.wait(5)
+                holding.set()
+                assert release.wait(2 * io_phase_timeout), "the stage writer did not reach the lock check"
                 raise RuntimeError("projection failed")
 
     def stage_writer():

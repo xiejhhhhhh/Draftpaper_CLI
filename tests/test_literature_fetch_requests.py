@@ -881,7 +881,7 @@ def test_prefetch_cache_does_not_hide_other_unfinished_work(tmp_path, monkeypatc
     (tmp_path / "references").mkdir()
     (tmp_path / "references/query_contract.json").write_text("{}", encoding="utf-8")
     monkeypatch.setattr(adapter, "load_literature_fetch_policy", lambda *args, **kwargs: {"mode": "evidence_on_demand"})
-    monkeypatch.setattr(adapter, "apply_relevance_gate", lambda items, contract: (items, []))
+    monkeypatch.setattr(adapter, "apply_relevance_gate", lambda items, contract, *, scope_observations=None: (items, []))
     monkeypatch.setattr(adapter, "resolve_literature_identities", lambda root, items, **kwargs: (items, {}))
     monkeypatch.setattr(
         adapter,

@@ -112,6 +112,18 @@ def test_openalex_read_only_rate_limit_diagnosis_keeps_only_bounded_reason(monke
     assert calls == ["first"]
 
 
+def test_deferred_retry_delay_does_not_round_up_past_provider_limit(monkeypatch):
+    clock = [248.001]
+    monkeypatch.setattr(providers, "monotonic", lambda: clock[0])
+    backoff = providers.ProviderSearchBackoff()
+    backoff.defer(1800)
+    assert backoff.pending_delay() == (True, 1800)
+    clock[0] += 1.05
+    assert backoff.pending_delay() == (True, 1799)
+    clock[0] += 1800
+    assert backoff.pending_delay() == (False, None)
+
+
 @pytest.mark.parametrize("grouped", [False, True])
 def test_online_project_search_defers_rate_limited_sources_independently(tmp_path, monkeypatch, grouped):
     root = create_project(root=tmp_path, idea="Regional sensor observations with irregular sampling",
@@ -174,12 +186,14 @@ def test_online_project_search_defers_rate_limited_sources_independently(tmp_pat
     monkeypatch.delenv("DRAFTPAPER_DISABLE_SPECIALIZED_PROVIDERS", raising=False)
     monkeypatch.setenv("DRAFTPAPER_DISABLE_IDENTITY_NETWORK", "1")
     search.search_literature_for_project(root, research_query_plan=plan, include_online=True,
+                                         query=None if grouped else queries[1]["query"],
                                          fetch_policy_mode="resolve_only", enrich_code_sources=False)
 
     assert openalex_calls == [queries[0]["query"]]
     assert semantic_calls == [queries[0]["query"]]
     assert crossref_calls == [row["query"] for row in queries]
     report = json.loads((root / "references/literature_provider_report.json").read_text(encoding="utf-8"))
+    assert report["source_mode"] == ("research_query_plan" if grouped else "live_providers")
     assert report["status"] == "success_with_items"
     assert report["partial_provider_failure"] is True
     assert [row["status"] for row in report["queries"]] == ["rate_limited", "success_with_items", "rate_limited"]

@@ -6,7 +6,7 @@ description: Use when Claude Code, Codex, or another supported coding agent oper
 
 # Draftpaper-loop Workflow
 
-Use `draftpaper_cli` as authority. Never infer stage order or hand-edit workflow state. Do not directly edit project.json. Do not directly edit stage_manifest files, passports, evidence snapshots, or append-only ledgers.
+Use `draftpaper_cli` as authority. Do not directly edit project.json. Do not directly edit stage_manifest files, passports, snapshots, or ledgers.
 
 ## Control Loop
 
@@ -18,8 +18,8 @@ python -m draftpaper_cli.cli status --project <project>
 python -m draftpaper_cli.cli verify-next-action --project <project>
 ```
 
-After preconditions pass, accept runtime updates explicitly with
-`session-preflight --accept-runtime-update`; mismatches stop workflow.
+Stop on runtime mismatches; accept authorized updates with
+`session-preflight --accept-runtime-update`.
 Status omits bodies; audit explicitly before release.
 On `rollback_incomplete`, preserve unattributed files; inspect receipts with `doctor`.
 Never blindly restore/rerun.
@@ -34,13 +34,10 @@ Git, and MiKTeX. Verify remediation in temporary outputs:
 python -m draftpaper_cli verify-environment --target publication --compile-latex --output <output>
 ```
 
-Checks include pypdf, XeLaTeX/pdfLaTeX, BibTeX, `kpsewhich`, citations and
-non-empty PDF. Never test on real papers. MinerU, GPU,
-Node.js, Java and discipline packages are optional. Use
-`requirements/runtime-constraints.txt` with the selected extra. `minimal` and
-`plotting` support Python 3.10-3.12; other extras need 3.11-3.12. `research`
-adds fulltext; `agent` adds MCP. Browser assets are opt-in. Doctor does not
-expose optional-provider secrets.
+Verify pypdf, XeLaTeX/pdfLaTeX, BibTeX, kpsewhich, citations and PDF output without real papers.
+Use `requirements/runtime-constraints.txt`: minimal/plotting support Python 3.10-3.12;
+other extras need 3.11-3.12. Research adds fulltext; agent adds MCP. MinerU, GPU,
+Node.js, Java, discipline packages and browser assets are optional.
 
 ## Evidence and Literature
 
@@ -50,13 +47,11 @@ Record method inputs, outputs, hashes, scope. Validate
 `FigureCodeTrace v2`; compare identity before values because models, cohorts,
 splits, or denominators may differ.
 
-Use the default `search-literature` plan: Core derives separate primary-evidence and
-method-background queries from the current idea and matching blueprint. If `literature_plan` has gaps, first
-resolve them from existing project context and use a validated query plan if needed.
-Ask only about the unresolved scope; never retry with an unscoped query.
-Plan readiness is not evidence readiness. If `research_scope_screening` reports no
-primary pass, inspect the per-query missing anchors and task/material reasons first.
-Report method-only matches separately; do not drop a required scientific condition.
+Default `search-literature` separates primary evidence and method background
+using the idea and matching blueprint. Resolve `literature_plan` gaps from context;
+ask only about unresolved scope, never search unscoped. For zero primary passes,
+inspect `research_scope_screening` and per-query reasons. Report methods separately;
+never drop a scientific requirement.
 
 `search-literature` discovers candidates through symmetric discipline/topic gates;
 vendored paper-fetch resolves DOI/title/author/year and fetches evidence only on demand.
@@ -84,12 +79,10 @@ changes require a fresh packet before Learn publishes literature cards.
 
 ## Human Review
 
-New checkpoints write readable Chinese and English decision pages,
-`stage_audit.json`, `stage_summary.json`, an artifact manifest, and a
-confirmation request. Technical audit HTML is created only by
-`render-checkpoint-audit` in `.draftpaper/render_cache/audit/`; it is temporary
-and never an immutable package artifact. Do not create a project-external
-readability sidecar.
+Checkpoints write bilingual decision pages, `stage_audit.json`, `stage_summary.json`,
+artifact manifest and confirmation request. `render-checkpoint-audit` alone writes
+temporary technical HTML in `.draftpaper/render_cache/audit/`, outside the immutable package.
+Do not create a project-external readability sidecar.
 
 Research-plan review uses an immutable `HumanReviewPacket`: read with
 `show-human-review-packet`, validate with `validate-research-plan-review`,
@@ -98,9 +91,9 @@ compare with `compare-research-plan-decision`, and explain reopens with
 changes to question, data role, method, cohort, split, metric, claim boundary,
 or figure semantics need a new decision.
 
-For a checkpoint, show the readable decision page first, then its semantic
-delta, deliverables, exclusions, unresolved issues, and confirmation meaning.
-Use `inspect-review-evidence --ref <reference>` only for selected evidence.
+Show the decision page first, then changes, deliverables, exclusions, unresolved
+issues, and confirmation meaning. Inspect only selected evidence with
+`inspect-review-evidence --ref <reference>`.
 `show-checkpoint-summary`, `render-checkpoint-audit`,
 `validate-checkpoint-readability`, and `shadow-checkpoint-v6` are read-only.
 
@@ -115,17 +108,12 @@ the returned page, then acknowledge only after display. Acknowledgement records
 delivery only (`decision_status=pending`), never scientific approval; an
 already-delivered notice must not be repeated.
 
-Before C3, use `prepare-core-evidence-batch` and resolve readiness blockers.
-For a legacy checkpoint without batch scope, inspect
-`shadow-core-evidence-batch-migration` before any resume, confirmation, or Agent
-review. If it reports `associate_complete_legacy_request`, register the full
-authoritative scope with `prepare-core-evidence-batch`; this may seal the
-unchanged request association without rewriting the checkpoint event. Reuse
-only a complete, unchanged package/candidate; pending still needs author
-confirmation, and only a valid `approve/user_confirmed` receipt may resume that
-same checkpoint. Never reuse rejected, refinement, Agent, or system decisions.
-If scope or identity is incomplete/mismatched, reconcile fully and prepare a
-new batch; retain the old packet as audit-only.
+Resolve blockers from `prepare-core-evidence-batch` before C3. For unscoped legacy
+checkpoints, run `shadow-core-evidence-batch-migration` before resume or review.
+Only `associate_complete_legacy_request` allows registering the authoritative
+scope against an unchanged candidate/package. Pending still needs the author;
+only a valid `approve/user_confirmed` receipt may resume that checkpoint.
+Otherwise reconcile and prepare a new batch; keep the old packet as audit-only.
 
 ## Stage Order
 

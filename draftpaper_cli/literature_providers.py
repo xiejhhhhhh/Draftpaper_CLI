@@ -71,17 +71,22 @@ class ProviderSearchBackoff:
     resume_at: float = 0.0
     retry_not_before_utc: str | None = None
     rate_limit_reason: str | None = None
+    retry_after_seconds: int | None = None
 
     def defer(self, seconds: int | None, *, reason: str | None = None) -> None:
         self.resume_at = math.inf if seconds is None else monotonic() + seconds
         self.retry_not_before_utc = _retry_deadline_utc(seconds)
         self.rate_limit_reason = reason
+        self.retry_after_seconds = seconds
 
     def pending_delay(self) -> tuple[bool, int | None]:
         remaining = self.resume_at - monotonic()
         if remaining <= 0:
             return False, None
-        return True, None if math.isinf(remaining) else math.ceil(remaining)
+        if math.isinf(remaining):
+            return True, None
+        delay = math.ceil(remaining)
+        return True, min(delay, self.retry_after_seconds) if self.retry_after_seconds is not None else delay
 
     def observe_limit(
         self, provider: str, exc: Exception, *, credential_mode: str = "",

@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -62,14 +63,20 @@ def project_discipline_context(project: str | Path, *, extra_text: str = "") -> 
 
 
 def discipline_context_text(context: dict[str, Any]) -> str:
+    def semantic_json(key: str, limit: int) -> str:
+        value = context.get(key) or {}
+        if isinstance(value, dict):
+            value = {k: v for k, v in value.items() if k not in {"project_id", "project_slug", "project_path"}}
+        return compact_json(value, limit)
+
     chunks = [
-        compact_json(context.get("metadata") or {}, 1600),
+        semantic_json("metadata", 1600),
         str(context.get("research_plan") or ""),
         str(context.get("literature_review_notes") or ""),
-        compact_json(context.get("data_context") or {}, 1800),
-        compact_json(context.get("method_requirements") or {}, 1800),
-        compact_json(context.get("result_validity") or {}, 1600),
-        compact_json(context.get("journal_profile") or {}, 1200),
+        semantic_json("data_context", 1800),
+        semantic_json("method_requirements", 1800),
+        semantic_json("result_validity", 1600),
+        semantic_json("journal_profile", 1200),
         str(context.get("extra_text") or ""),
     ]
     return " ".join(chunks).lower()
@@ -234,7 +241,17 @@ def infer_discipline_from_text(text: str) -> dict[str, Any]:
     ]
     geography_score = sum(1 for term in geography_terms if term in lowered)
     astronomy_score = sum(1 for term in astronomy_terms if term in lowered)
-    machine_learning_score = sum(1 for term in machine_learning_terms if term in lowered)
+    # Short method markers must not match fragments of identifiers or other words.
+    short_ml_terms = {"r2", "f1", "cnn", "tcn", "shap"}
+    matched_ml_terms = [
+        term for term in machine_learning_terms
+        if (
+            bool(re.search(rf"(?<![a-z0-9]){term}(?![a-z0-9])", lowered))
+            if term in short_ml_terms
+            else term in lowered
+        )
+    ]
+    machine_learning_score = len(matched_ml_terms)
     ecology_score = sum(1 for term in ecology_terms if term in lowered)
     bioinformatics_score = sum(1 for term in bioinformatics_terms if term in lowered)
     finance_score = sum(1 for term in finance_terms if term in lowered)
@@ -479,7 +496,7 @@ def infer_discipline_from_text(text: str) -> dict[str, Any]:
             "discipline": "machine_learning",
             "engine": "machine_learning",
             "confidence": "high" if machine_learning_score >= 4 else "medium",
-            "matched_terms": [term for term in machine_learning_terms if term in lowered],
+            "matched_terms": matched_ml_terms,
             "subdisciplines": sorted(set(subdisciplines)) or ["machine_learning"],
         })
     return with_composite_fields({

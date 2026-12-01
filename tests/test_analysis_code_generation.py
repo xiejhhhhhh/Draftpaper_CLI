@@ -396,7 +396,10 @@ class AnalysisCodeGenerationTests(unittest.TestCase):
         from draftpaper_cli.analysis_code import generate_analysis_code
 
         with tempfile.TemporaryDirectory() as tmp:
-            project = create_project(root=tmp, idea="Wheat NDVI proxy analysis", field="remote sensing agronomy")
+            project = create_project(
+                root=tmp, idea="Wheat NDVI proxy analysis", field="remote sensing agronomy",
+                project_id_override="10f17c00ba123c411012a4522d7f6717",
+            )
             (project.path / "research_plan" / "research_plan.md").write_text("# Plan\n\nExploratory wheat NDVI analysis.\n", encoding="utf-8")
             raw_rows = "\n".join(f"{i},{i % 3}" for i in range(1, 101))
             processed_rows = "\n".join(f"{i},{0.2 + i / 1000:.3f},{i % 8}" for i in range(1, 41))

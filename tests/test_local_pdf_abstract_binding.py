@@ -28,7 +28,7 @@ def _pdf(path, lines):
     page[name("/Resources")] = DictionaryObject({
         name("/Font"): DictionaryObject({
             name("/F1"): DictionaryObject({name("/Type"): name("/Font"), name("/Subtype"): name("/Type1"),
-                                           name("/BaseFont"): name("/Helvetica")}),
+                                           name("/BaseFont"): name("/Helvetica"), name("/Encoding"): name("/WinAnsiEncoding")}),
         }),
     })
     content = DecodedStreamObject()

@@ -227,6 +227,7 @@ def _row_html(row: Mapping[str, Any]) -> str:
         f'<div><dt>{_pair(*title)}</dt><dd>{_pair(*_SCIENTIFIC_LABELS[field].get(str(row["states"].get(field)), ("待核验", "Needs verification")))}</dd></div>'
         for field, title in (("admission", ("科研准入", "Scientific admission")), ("confirmation", ("语料确认", "Corpus confirmation")), ("deep_reading", ("教学深读", "Teaching analysis")))
     )
+    admission = _admission_html(row) if row.get("admission_assessment") else ""
     evidence = []
     for entry in row["evidence"]:
         href = _url(str(entry.get("path") or ""), evidence=True)
@@ -255,7 +256,7 @@ def _row_html(row: Mapping[str, Any]) -> str:
 <details class="reading"><summary>{_pair("展开数据、方法与结论初筛", "Expand data, methods and findings")}</summary>{content}</details>
 <details><summary>{_pair("原文证据与材料状态", "Source evidence and material status")} ({len(evidence)})</summary><ul>{''.join(evidence) or '<li>' + no_evidence + '</li>'}</ul></details>
 </td>
-<td>{use}</td><td>{_label(state)}<details><summary>{_pair("状态与待办", "States and next actions")}</summary><dl class="scientific-states">{scientific}</dl><ul class="next-actions">{actions}</ul></details><details><summary>{_pair("技术核查", "Technical audit")}</summary><pre>{technical}</pre></details></td>
+<td>{use}</td><td>{_label(state)}<details><summary>{_pair("状态与待办", "States and next actions")}</summary><dl class="scientific-states">{scientific}</dl>{admission}<ul class="next-actions">{actions}</ul></details><details><summary>{_pair("技术核查", "Technical audit")}</summary><pre>{technical}</pre></details></td>
 <td>{_score_value(row['scores']['citation_weight'])}{metric_text}</td><td>{_score_value(row['scores']['relevance_score'])}</td><td class="journal">{_journal(row)}</td></tr>'''
 
 

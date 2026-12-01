@@ -1,7 +1,7 @@
 {
   "schema_version": "dpl.release_manifest.v1",
   "package_version": "0.43.2",
-  "workflow_skill_sha256": "e829ef84029ff7059580803bcd7d7f2b5387ad6feaca2672bad891cc7dc55b5b",
+  "workflow_skill_sha256": "dfb6c8e8fa16438a533771457eaf28b5adbb32a1a4b8e99827b283f051aad246",
   "workflow_contract_sha256": "da91721b8f289624ce2a1a61520b079ea7a69358b3fc6f9ecdee74e20aabc5bd",
   "plugin_count": 230,
   "fixture_count": 601,
